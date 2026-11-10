@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pitchside Lab</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="dot"></span>Pitchside Lab</div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-view="drills" role="tab">Drill Counter</button>
+      <button class="tab" data-view="match" role="tab">Match Studio</button>
+      <button class="tab" data-view="history" role="tab">Progress</button>
+    </nav>
+    <div class="status" id="modelStatus">Models load on first use · all processing stays on this device</div>
+  </header>
+
+  <!-- ============ DRILL COUNTER ============ -->
+  <section class="view active" id="view-drills">
+    <div class="stage-wrap">
+      <div class="stage" id="drillStage">
+        <canvas id="drillCanvas"></canvas>
+        <div class="empty" id="drillEmpty">
+          <h2>Count touches automatically</h2>
+          <p>Use your camera live, or upload a drill video. Pose + ball detection run in your browser.</p>
+          <div class="row">
+            <button class="btn primary" id="drillCamBtn">Use camera</button>
+            <label class="btn">Upload video<input type="file" id="drillFile" accept="video/*" hidden /></label>
+          </div>
+        </div>
+        <div class="flash" id="drillFlash"></div>
+        <div class="warn hidden" id="drillWarn">Ball not detected</div>
+      </div>
+      <div class="transport" id="drillTransport">
+        <button class="btn" id="drillPlay">Start</button>
+        <button class="btn" id="drillReset">Reset</button>
+        <button class="btn ghost" id="drillMinus">−1</button>
+        <button class="btn ghost" id="drillPlus">+1</button>
+        <span class="spacer"></span>
+        <label class="chk"><input type="checkbox" id="drillSkeleton" checked /> Skeleton</label>
+        <label class="chk"><input type="checkbox" id="drillMirror" /> Mirror</label>
+        <button class="btn" id="drillSave">Save session</button>
+      </div>
+    </div>
+    <aside class="panel">
+      <div class="field">
+        <label>Drill</label>
+        <select id="drillSelect"></select>
+        <p class="hint" id="drillDesc"></p>
+      </div>
+      <div class="big-counter"><div class="num" id="drillCount">0</div><div class="lbl">touches</div></div>
+      <div class="stats-grid">
+        <div><b id="drillPace">0</b><span>per min (30s)</span></div>
+        <div><b id="drillTime">0:00</b><span>elapsed</span></div>
+        <div><b id="drillLeft">0</b><span>left foot</span></div>
+        <div><b id="drillRight">0</b><span>right foot</span></div>
+        <div><b id="drillThigh">0</b><span>knee / thigh</span></div>
+        <div><b id="drillStreak">0</b><span>best streak</span></div>
+      </div>
+      <div class="field">
+        <label>Touches per 5 s</label>
+        <canvas id="drillSpark" class="spark"></canvas>
+      </div>
+      <div class="field">
+        <label>Sensitivity <span id="sensVal">1.0</span></label>
+        <input type="range" id="drillSens" min="0.5" max="2" step="0.1" value="1" />
+      </div>
+      <div class="field">
+        <label>Player</label>
+        <input type="text" id="drillPlayer" placeholder="Player name" />
+      </div>
+      <div class="field">
+        <label>Model quality</label>
+        <select id="drillModel">
+          <option value="fast">Fast (lite pose, lite0 ball)</option>
+          <option value="accurate">Accurate (full pose, lite2 ball)</option>
+        </select>
+      </div>
+    </aside>
+  </section>
+
+  <!-- ============ MATCH STUDIO ============ -->
+  <section class="view" id="view-match">
+    <div class="stage-wrap">
+      <div class="toolbar" id="toolbar">
+        <button class="tool active" data-tool="select" title="Select player (S)">Select</button>
+        <button class="tool" data-tool="arrow" title="Arrow (A)">Arrow</button>
+        <button class="tool" data-tool="line" title="Line (L)">Line</button>
+        <button class="tool" data-tool="cross" title="Cross arc (C)">Cross</button>
+        <button class="tool" data-tool="free" title="Freehand (F)">Pen</button>
+        <button class="tool" data-tool="label" title="Text (T)">Text</button>
+        <button class="tool" data-tool="ring" title="Ring a player (R)">Ring</button>
+        <button class="tool" data-tool="zone" title="Shaded zone (Z)">Zone</button>
+        <input type="color" id="toolColor" value="#ffd23f" title="Colour" />
+        <select id="toolDur" title="How long new drawings stay">
+          <option value="3">3 s</option><option value="5" selected>5 s</option><option value="10">10 s</option><option value="-1">Whole clip</option>
+        </select>
+        <button class="btn ghost" id="undoBtn" title="Undo (Ctrl+Z)">Undo</button>
+        <span class="spacer"></span>
+        <button class="btn" id="calibBtn">Calibrate pitch</button>
+      </div>
+      <div class="stage" id="matchStage">
+        <canvas id="matchCanvas"></canvas>
+        <div class="empty" id="matchEmpty">
+          <h2>Upload a match clip</h2>
+          <p>Players and ball are detected and tracked locally. Calibrate the pitch for real distances, speeds and offside lines.</p>
+          <label class="btn primary">Choose video<input type="file" id="matchFile" accept="video/*" hidden /></label>
+          <p class="hint">Or <label class="link">import a saved project<input type="file" id="projectFile" accept=".json" hidden /></label></p>
+        </div>
+        <div class="progress hidden" id="analyzeProgress"><div class="bar"><i></i></div><span></span><button class="btn ghost" id="analyzeCancel">Stop</button></div>
+        <div class="calib-help hidden" id="calibHelp"></div>
+      </div>
+      <div class="transport">
+        <button class="btn" id="matchPlay">Play</button>
+        <button class="btn ghost" id="stepBack" title="Back 1 frame (,)">‹</button>
+        <button class="btn ghost" id="stepFwd" title="Forward 1 frame (.)">›</button>
+        <span class="time" id="matchTime">0:00 / 0:00</span>
+        <div class="scrub"><input type="range" id="matchScrub" min="0" max="1000" value="0" /><div class="marks" id="clipMarks"></div></div>
+        <select id="matchRate"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select>
+        <button class="btn" id="bookmarkBtn" title="Add clip marker (M)">+ Marker</button>
+      </div>
+    </div>
+    <aside class="panel" id="matchPanel">
+      <div class="seg" id="matchTabs">
+        <button class="active" data-ptab="analysis">Analysis</button>
+        <button data-ptab="player">Player</button>
+        <button data-ptab="clips">Clips</button>
+        <button data-ptab="export">Export</button>
+      </div>
+
+      <div class="ptab active" id="ptab-analysis">
+        <div class="field">
+          <label>Tracking</label>
+          <div class="row">
+            <select id="sampleFps"><option value="5">5 fps</option><option value="10" selected>10 fps</option><option value="15">15 fps</option></select>
+            <select id="matchModel"><option value="detLite0">Fast</option><option value="detLite2" selected>Accurate</option></select>
+            <button class="btn primary" id="analyzeBtn" disabled>Analyse clip</button>
+          </div>
+          <p class="hint" id="analyzeInfo">Upload a clip first.</p>
+        </div>
+        <div class="field">
+          <label>Overlays</label>
+          <div class="chips">
+            <label class="chk"><input type="checkbox" id="ovBoxes" checked /> Player IDs</label>
+            <label class="chk"><input type="checkbox" id="ovBall" checked /> Ball trail</label>
+            <label class="chk"><input type="checkbox" id="ovShape" /> Team shape</label>
+            <label class="chk"><input type="checkbox" id="ovOffside" /> Offside line</label>
+            <label class="chk"><input type="checkbox" id="ovPass" checked /> Predict pass</label>
+            <label class="chk"><input type="checkbox" id="ovMini" checked /> Minipitch</label>
+          </div>
+        </div>
+        <div class="field">
+          <label>Teams</label>
+          <div class="teams" id="teamsBox">
+            <div class="team"><input type="color" id="teamColor0" value="#3fa7ff" /><input id="teamName0" value="Home" /></div>
+            <div class="team"><input type="color" id="teamColor1" value="#ff5a5f" /><input id="teamName1" value="Away" /></div>
+          </div>
+          <div class="row">
+            <label class="chk"><input type="checkbox" id="homeAttacksRight" checked /> Home attacks →</label>
+            <button class="btn ghost" id="reclusterBtn">Re-detect teams</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>Team summary</label>
+          <div id="teamSummary" class="summary hint">Run analysis to see possession, passes and distance.</div>
+        </div>
+        <div class="field">
+          <label>Minipitch</label>
+          <canvas id="miniPitch" class="mini"></canvas>
+        </div>
+      </div>
+
+      <div class="ptab" id="ptab-player">
+        <p class="hint" id="playerHint">Pick a player with the Select tool.</p>
+        <div id="playerCard" class="hidden">
+          <div class="pc-head">
+            <div><input id="pcName" class="pc-name" /><div class="hint" id="pcId"></div></div>
+            <div class="rating"><b id="pcRating">–</b><span>rating</span></div>
+          </div>
+          <div class="row">
+            <select id="pcTeam"><option value="0">Home</option><option value="1">Away</option><option value="2">Referee / other</option></select>
+            <label class="chk"><input type="checkbox" id="pcSpotlight" /> Spotlight + follow</label>
+          </div>
+          <canvas id="pcRadar" class="radar"></canvas>
+          <div class="stats-grid" id="pcStats"></div>
+          <div class="field"><label>Heatmap</label><canvas id="pcHeat" class="mini"></canvas></div>
+          <div class="field"><label>Read</label><p id="pcRead" class="read"></p></div>
+          <button class="btn ghost" id="pcMerge">Merge with another ID…</button>
+        </div>
+      </div>
+
+      <div class="ptab" id="ptab-clips">
+        <p class="hint">Markers (M) save moments with a note. Click to jump.</p>
+        <ul id="clipList" class="clips"></ul>
+        <div class="field">
+          <label>Drawings</label>
+          <ul id="annList" class="clips"></ul>
+        </div>
+      </div>
+
+      <div class="ptab" id="ptab-export">
+        <div class="field">
+          <label>Format</label>
+          <select id="exportAspect">
+            <option value="native">Original</option>
+            <option value="9:16">Vertical 9:16</option>
+            <option value="1:1">Square 1:1</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Range</label>
+          <div class="row">
+            <select id="exportRange"><option value="all">Whole clip</option><option value="marker">Around selected marker (±5 s)</option></select>
+          </div>
+        </div>
+        <button class="btn primary" id="exportBtn" disabled>Export video with overlays</button>
+        <p class="hint" id="exportInfo">Renders in real time with overlays burned in (MP4 where your browser supports it, otherwise WebM).</p>
+        <hr />
+        <button class="btn" id="saveProject" disabled>Save project (.json)</button>
+        <button class="btn" id="exportCsv" disabled>Player stats (.csv)</button>
+        <p class="hint">A project file holds tracking, calibration, teams, drawings and markers. Share it with another coach together with the video.</p>
+      </div>
+    </aside>
+  </section>
+
+  <!-- ============ HISTORY ============ -->
+  <section class="view" id="view-history">
+    <div class="history">
+      <h2>Drill progress</h2>
+      <div class="row"><select id="histPlayer"></select><select id="histDrill"></select><button class="btn ghost" id="histClear">Clear history</button></div>
+      <canvas id="histChart" class="hist-chart"></canvas>
+      <table class="hist-table"><thead><tr><th>Date</th><th>Player</th><th>Drill</th><th>Touches</th><th>Duration</th><th>Pace/min</th><th>Best streak</th></tr></thead><tbody id="histBody"></tbody></table>
+    </div>
+  </section>
+
+  <dialog id="calibDialog">
+    <form method="dialog">
+      <h3>Calibrate pitch</h3>
+      <p class="hint">Pick 4 pitch points you can see, then click them on the video in order: top-left, top-right, bottom-right, bottom-left (as they appear on screen). Works for a fixed camera; pan/zoom shots break calibration.</p>
+      <select id="calibPreset"></select>
+      <div class="row hidden" id="calibCustom"><input type="number" id="calibW" value="40" step="0.1" /> × <input type="number" id="calibH" value="20" step="0.1" /> m</div>
+      <div class="row"><button type="button" class="btn primary" data-act="ok">Start clicking</button><button type="button" class="btn ghost" data-act="cancel">Cancel</button><button type="button" class="btn ghost" data-act="clear">Remove calibration</button></div>
+    </form>
+  </dialog>
+
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
