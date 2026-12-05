@@ -1,14 +1,19 @@
-import { analyzeVideo, clusterTeams } from './analysis.js';
-import { computeStats, playerRead } from './stats.js';
-import { solveHomography, invertH, CAL_PRESETS, PITCH } from './homography.js';
-import { renderFrame, snapshot, drawPitch, drawMiniPitch, label } from './render.js';
-import { setStatus, fmtTime, fmtTimePrecise, download, hiDPI, rgba, ensureDuration } from './util.js';
+import { analyzeVideo, clusterTeams } from './analysis.js?v=10';
+import { computeStats, playerRead } from './stats.js?v=10';
+import { solveHomography, invertH, CAL_PRESETS, PITCH } from './homography.js?v=10';
+import { renderFrame, snapshot, drawPitch, drawMiniPitch, label } from './render.js?v=10';
+import { detectEvents, mergedEvents, countEvents, EVENT_TYPES } from './events.js?v=10';
+import { drawBoard, hitBoard } from './board.js?v=10';
+import { camAt, calibrations } from './pitchmap.js?v=10';
+import { footballModelsAvailable } from './yolo.js?v=10';
+import { setStatus, fmtTime, fmtTimePrecise, download, hiDPI, rgba, ensureDuration, fitCanvas } from './util.js?v=10';
 
 const $ = (id) => document.getElementById(id);
 
 export function initMatchMode() {
   const canvas = $('matchCanvas');
   const ctx = canvas.getContext('2d');
+  const refit = fitCanvas(canvas, $('matchStage'));
   const video = document.createElement('video');
   video.playsInline = true;
   video.preload = 'auto';
@@ -33,7 +38,7 @@ export function initMatchMode() {
   let selectedMarker = null;
 
   const newProject = (name) => ({
-    version: 1,
+    version: 2,
     videoName: name,
     W: video.videoWidth,
     H: video.videoHeight,
@@ -41,7 +46,9 @@ export function initMatchMode() {
     sampleFps: 10,
     frames: [],
     players: {},
-    calib: null,
+    calibs: [], // one calibration per camera shot (see pitchmap.js)
+    events: [], // manually tagged events
+    dismissedEvents: [], // keys of auto-detected events the user removed
     annotations: [],
     markers: [],
     teams: [{ name: $('teamName0').value, color: $('teamColor0').value }, { name: $('teamName1').value, color: $('teamColor1').value }],
@@ -58,6 +65,7 @@ export function initMatchMode() {
     await ensureDuration(video);
     canvas.width = video.videoWidth;
     canvas.height = video.videoHeight;
+    refit();
     $('matchEmpty').classList.add('hidden');
     S.project = newProject(f.name);
     S.stats = null;
@@ -88,7 +96,9 @@ export function initMatchMode() {
 
   function applyProject(p) {
     const keepDims = { W: video.videoWidth, H: video.videoHeight, duration: video.duration };
-    S.project = { ...p, ...keepDims };
+    S.project = { events: [], dismissedEvents: [], ...p, ...keepDims };
+    calibrations(S.project);
+    delete S.project.calib;
     if (p.W && (p.W !== keepDims.W || p.H !== keepDims.H)) alert('Video size differs from the project. Overlays may not line up.');
     $('teamName0').value = p.teams[0].name; $('teamColor0').value = p.teams[0].color;
     $('teamName1').value = p.teams[1].name; $('teamColor1').value = p.teams[1].color;
@@ -104,11 +114,18 @@ export function initMatchMode() {
     cancelAnalyze = false;
     video.pause();
     const fps = +$('sampleFps').value;
-    const model = $('matchModel').value;
+    let model = $('matchModel').value;
+    if (model === 'football' && !(await footballModelsAvailable())) {
+      alert('Football models not found in /models (build them with: python models/convert.py, see README). Using the general detector instead.');
+      model = 'detLite2';
+    }
     const prog = $('analyzeProgress');
     prog.classList.remove('hidden');
     $('analyzeBtn').disabled = true;
     setStatus('Loading detector…');
+    // Long videos take hours: keep the computer awake while analysing (released when done).
+    let wake = null;
+    try { wake = await navigator.wakeLock?.request('screen'); } catch { /* not allowed: carry on */ }
     try {
       const res = await analyzeVideo(video, {
         fps, model, tiled: true,
@@ -123,15 +140,20 @@ export function initMatchMode() {
       S.liveFrame = null;
       S.project.frames = res.frames;
       S.project.players = res.players;
+      S.project.autoCalibs = res.autoCalibs || [];
       S.project.sampleFps = fps;
       autoTeams();
       setStatus(`Tracked ${Object.keys(res.players).length} IDs over ${res.frames.length} frames`);
-      $('analyzeInfo').textContent = `Tracked ${Object.keys(res.players).length} player IDs across ${res.frames.length} sampled frames. Use Select to fix teams or merge IDs.`;
+      const wide = res.frames.length - (res.skipped || 0);
+      const skipped = res.skipped ? ` ${res.skipped} frames outside the wide camera view (close-ups, replays, crowd) were skipped.` : '';
+      const withBall = res.frames.filter((f) => f.b).length;
+      $('analyzeInfo').textContent = `Tracked ${Object.keys(res.players).length} player IDs across ${wide} wide-view frames; ball located in ${wide ? Math.round((100 * withBall) / wide) : 0}% of them.${skipped} Use Select to fix teams or merge IDs.`;
     } catch (err) {
       console.error(err);
       alert('Analysis failed: ' + err.message);
       setStatus('Analysis failed');
     } finally {
+      wake?.release().catch(() => {});
       S.liveFrame = null;
       analyzing = false;
       prog.classList.add('hidden');
@@ -158,12 +180,24 @@ export function initMatchMode() {
     S.project.homeAttacksRight = $('homeAttacksRight').checked;
     $('pcTeam').options[0].text = S.project.teams[0].name;
     $('pcTeam').options[1].text = S.project.teams[1].name;
+    for (const k of [0, 1]) {
+      $('sbName' + k).textContent = S.project.teams[k].name;
+      $('sbDot' + k).style.background = S.project.teams[k].color;
+      document.querySelector(`#tagTeam [data-team="${k}"]`).textContent = S.project.teams[k].name;
+    }
   }
-  ['teamName0', 'teamName1', 'teamColor0', 'teamColor1', 'homeAttacksRight'].forEach((id) => ($(id).oninput = () => { readTeams(); renderTeamSummary(); }));
+  ['teamName0', 'teamName1', 'teamColor0', 'teamColor1', 'homeAttacksRight'].forEach((id) => ($(id).oninput = () => {
+    readTeams();
+    renderTeamSummary();
+    // Direction decides which goal each team attacks, so auto events depend on it.
+    if (id === 'homeAttacksRight' && S.stats) { S.autoEvents = detectEvents(S.project, S.stats); }
+    renderMatchTab();
+  }));
 
   function recompute() {
     if (!S.project?.frames.length) { S.stats = null; refreshAll(); return; }
     S.stats = computeStats(S.project);
+    S.autoEvents = detectEvents(S.project, S.stats);
     $('exportCsv').disabled = false;
     refreshAll();
   }
@@ -173,6 +207,7 @@ export function initMatchMode() {
     renderTeamSummary();
     renderPlayerCard();
     renderClips();
+    renderMatchTab();
   }
 
   // ---------- calibration ----------
@@ -185,7 +220,13 @@ export function initMatchMode() {
     onCalibChoice(btn.dataset.act);
   }));
   function onCalibChoice(v) {
-    if (v === 'clear') { S.project.calib = null; recompute(); return; }
+    if (v === 'clear') {
+      const { seg } = camAt(S.project, video.currentTime);
+      S.project.calibs = calibrations(S.project).filter((c) => (c.seg ?? 0) !== seg);
+      delete S.project.calib;
+      recompute();
+      return;
+    }
     if (v !== 'ok') return;
     video.pause();
     S.calibClicks = [];
@@ -207,7 +248,11 @@ export function initMatchMode() {
     S.calibClicks = null;
     showCalibHelp();
     if (!H || !Hinv) return alert('Those points are degenerate (three in a line?). Try again.');
-    S.project.calib = { H, Hinv, imgPts, pitchPts, preset: S.calibPreset };
+    // Remember the camera pan at this moment so the calibration follows the camera for the whole shot.
+    const { cam, seg } = camAt(S.project, video.currentTime);
+    S.project.calibs = calibrations(S.project).filter((c) => (c.seg ?? 0) !== seg);
+    S.project.calibs.push({ H, Hinv, imgPts, pitchPts, preset: S.calibPreset, cam, seg });
+    delete S.project.calib;
     calibPreviewUntil = performance.now() + 5000;
     recompute();
   }
@@ -322,9 +367,15 @@ export function initMatchMode() {
 
   document.addEventListener('keydown', (e) => {
     if (!$('view-match').classList.contains('active') || !S.project) return;
-    if (e.target.matches('input, select, textarea')) return;
+    if (e.target.matches?.('input, select, textarea')) return;
     if (e.key === 'Escape' && S.calibClicks) { S.calibClicks = null; showCalibHelp(); return; }
     if ((e.ctrlKey || e.metaKey) && e.key === 'z') { e.preventDefault(); $('undoBtn').click(); return; }
+    const tagKeys = { g: 'goal', h: 'shot', j: 'onTarget', k: 'corner', u: 'foul' };
+    if (tagKeys[e.key.toLowerCase()] && !e.ctrlKey && !e.metaKey) {
+      const team = e.shiftKey ? 1 - tagTeam : tagTeam;
+      return tagEvent(tagKeys[e.key.toLowerCase()], team);
+    }
+    if (e.key === 'v') return setView({ video: 'board', board: 'split', split: 'video' }[viewMode]);
     const map = { s: 'select', a: 'arrow', l: 'line', c: 'cross', f: 'free', t: 'label', r: 'ring', z: 'zone' };
     if (map[e.key]) return setTool(map[e.key]);
     if (e.key === ' ') { e.preventDefault(); $('matchPlay').click(); }
@@ -339,6 +390,7 @@ export function initMatchMode() {
     document.querySelectorAll('#matchTabs button').forEach((b) => b.classList.toggle('active', b.dataset.ptab === name));
     document.querySelectorAll('#matchPanel .ptab').forEach((p) => p.classList.toggle('active', p.id === 'ptab-' + name));
     if (name === 'player') renderPlayerCard();
+    if (name === 'match') renderMatchTab();
   }
 
   // ---------- team summary ----------
@@ -493,7 +545,16 @@ export function initMatchMode() {
     if (!S.project.markers.length) list.innerHTML = '<li class="hint">No markers yet.</li>';
     const marks = $('clipMarks');
     marks.innerHTML = '';
-    if (video.duration) S.project.markers.forEach((m) => { const i = document.createElement('i'); i.style.left = `${(m.t / video.duration) * 100}%`; marks.appendChild(i); });
+    if (video.duration) {
+      S.project.markers.forEach((m) => { const i = document.createElement('i'); i.style.left = `${(m.t / video.duration) * 100}%`; marks.appendChild(i); });
+      allEvents().filter((e) => e.type !== 'highlight' || e.auto).forEach((e) => {
+        const i = document.createElement('i');
+        i.className = `ev ${e.type}`;
+        i.title = EVENT_TYPES[e.type]?.label || e.type;
+        i.style.left = `${(e.t / video.duration) * 100}%`;
+        marks.appendChild(i);
+      });
+    }
 
     const al = $('annList');
     al.innerHTML = '';
@@ -507,11 +568,156 @@ export function initMatchMode() {
     if (!S.project.annotations.length) al.innerHTML = '<li class="hint">Nothing drawn yet.</li>';
   }
 
+  // ---------- view: video / board / split ----------
+  let viewMode = 'video';
+  const boardCanvas = $('boardCanvas');
+  const boardState = {};
+  let boardT = null; // board transform from the last draw (for clicks)
+  document.querySelectorAll('#viewSeg button').forEach((b) => (b.onclick = () => setView(b.dataset.mview)));
+  function setView(v) {
+    viewMode = v;
+    $('stageRow').dataset.view = v;
+    document.querySelectorAll('#viewSeg button').forEach((b) => b.classList.toggle('active', b.dataset.mview === v));
+    layoutSplit();
+    requestAnimationFrame(refit);
+  }
+  // Split view: stack video above board unless the stage is very wide; size each pane to its shape
+  // so neither is letterboxed into a thin strip.
+  function layoutSplit() {
+    const row = $('stageRow');
+    const vs = $('matchStage'), bs = $('boardStage');
+    if (viewMode !== 'split') { row.style.flexDirection = ''; vs.style.flex = bs.style.flex = ''; return; }
+    const va = (canvas.width || 16) / (canvas.height || 9), ba = (105 + 8) / (68 + 8);
+    const wide = row.clientWidth / Math.max(1, row.clientHeight) > va + ba - 0.4;
+    row.style.flexDirection = wide ? 'row' : 'column';
+    vs.style.flex = `${wide ? va : 1 / va} 1 0`;
+    bs.style.flex = `${wide ? ba : 1 / ba} 1 0`;
+  }
+  new ResizeObserver(() => { if (viewMode === 'split') { layoutSplit(); refit(); } }).observe($('stageRow'));
+  boardCanvas.addEventListener('pointerdown', (e) => {
+    if (!S.stats || !boardT) return;
+    const r = boardCanvas.getBoundingClientRect();
+    const x = (e.clientX - r.left) * (boardCanvas.width / r.width), y = (e.clientY - r.top) * (boardCanvas.height / r.height);
+    const p = hitBoard(S, snapshot(S, video.currentTime), boardT, x, y);
+    S.selected = p ? p.id : null;
+    if (p) showPanelTab('player'); else renderPlayerCard();
+  });
+
+  // ---------- events + match stats ----------
+  let tagTeam = 0;
+  document.querySelectorAll('#tagTeam button').forEach((b) => (b.onclick = () => {
+    tagTeam = +b.dataset.team;
+    document.querySelectorAll('#tagTeam button').forEach((x) => x.classList.toggle('active', x === b));
+  }));
+  const tagGrid = $('tagGrid');
+  for (const [type, d] of Object.entries(EVENT_TYPES)) {
+    if (type === 'highlight') continue;
+    const b = document.createElement('button');
+    b.className = 'btn ghost';
+    b.textContent = `${d.icon} ${d.label}`;
+    b.onclick = () => tagEvent(type, tagTeam);
+    tagGrid.appendChild(b);
+  }
+
+  function tagEvent(type, team) {
+    if (!S.project) return;
+    S.project.events ||= [];
+    S.project.events.push({ t: +video.currentTime.toFixed(2), type, team });
+    S.project.events.sort((a, b) => a.t - b.t);
+    flashBanner(type, team);
+    renderMatchTab();
+    renderClips();
+  }
+
+  const allEvents = () => (S.project ? mergedEvents(S.project, S.autoEvents) : []);
+
+  let banner = null; // {text, color, until}
+  function flashBanner(type, team) {
+    if (type !== 'goal') return;
+    banner = { text: `GOAL  ${S.project.teams[team]?.name || ''}`.trim(), color: S.project.teams[team]?.color || '#ffd23f', until: performance.now() + 2500 };
+  }
+
+  /** Scoreboard + optional goal banner for the video and board at time t. */
+  function hudAt(t) {
+    const evs = allEvents();
+    const score = [0, 1].map((k) => evs.filter((e) => e.type === 'goal' && e.team === k && e.t <= t).length);
+    let ban = null;
+    const g = evs.filter((e) => e.type === 'goal' && e.t <= t && t - e.t < 3).at(-1);
+    if (g) ban = { text: `GOAL  ${S.project.teams[g.team]?.name || ''}${g.auto ? ' ?' : ''}`, color: S.project.teams[g.team]?.color };
+    if (banner && performance.now() < banner.until) ban = banner;
+    return { score, clock: fmtTime(t), banner: ban };
+  }
+
+  let lastScoreKey = '';
+  function renderMatchTab() {
+    if (!S.project) return;
+    const t = video.currentTime || 0;
+    const evs = allEvents();
+    const { score } = hudAt(t);
+    $('sbScore0').textContent = score[0];
+    $('sbScore1').textContent = score[1];
+    const c = countEvents(evs, t);
+    const el = $('matchStats');
+    const st = S.stats;
+    const pct = (v) => (v == null ? '–' : `${Math.round(v * 100)}%`);
+    const rows = [
+      ['Goals', c[0].goal || 0, c[1].goal || 0],
+      ['Shots', c[0].shotsTotal, c[1].shotsTotal],
+      ['On target', c[0].onTargetTotal, c[1].onTargetTotal],
+      ['Possession', pct(st?.team[0].possession), pct(st?.team[1].possession)],
+      ['Passes (completed)', st ? `${st.team[0].passes} (${st.team[0].completed})` : '–', st ? `${st.team[1].passes} (${st.team[1].completed})` : '–'],
+      ['Saves', c[0].save || 0, c[1].save || 0],
+      ['Corners', c[0].corner || 0, c[1].corner || 0],
+      ['Free kicks', c[0].freeKick || 0, c[1].freeKick || 0],
+      ['Fouls', c[0].foul || 0, c[1].foul || 0],
+      ['Offsides', c[0].offside || 0, c[1].offside || 0],
+      ['Cards', `${c[0].yellow || 0}🟨 ${c[0].red || 0}🟥`, `${c[1].yellow || 0}🟨 ${c[1].red || 0}🟥`],
+      ['Sprints', st?.team[0].sprints ?? '–', st?.team[1].sprints ?? '–'],
+      ['Distance', st ? `${st.calibrated ? '' : '≈'}${(st.team[0].distance / 1000).toFixed(2)} km` : '–', st ? `${st.calibrated ? '' : '≈'}${(st.team[1].distance / 1000).toFixed(2)} km` : '–'],
+    ];
+    el.classList.remove('hint');
+    el.innerHTML = `<table class="stats-table"><tr><th></th><th style="color:${S.project.teams[0].color}">${esc(S.project.teams[0].name)}</th><th style="color:${S.project.teams[1].color}">${esc(S.project.teams[1].name)}</th></tr>${rows.map((r) => `<tr><td>${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td></tr>`).join('')}</table>`;
+    lastScoreKey = `${score}|${Math.floor(t)}`;
+
+    const list = $('eventList');
+    list.innerHTML = '';
+    $('evCount').textContent = evs.length ? `(${evs.length})` : '';
+    for (const e of evs) {
+      const d = EVENT_TYPES[e.type] || { label: e.type, icon: '•' };
+      const li = document.createElement('li');
+      if (e.type === 'goal') li.className = 'goal';
+      const teamCol = e.team === 0 || e.team === 1 ? S.project.teams[e.team].color : '#888';
+      const teamName = e.team === 0 || e.team === 1 ? S.project.teams[e.team].name : '';
+      li.innerHTML = `<span class="t">${fmtTimePrecise(e.t)}</span><i class="ev-team" style="background:${teamCol}"></i>
+        <span class="ev-main">${d.icon} ${d.label} · ${esc(teamName)} ${e.auto ? `<span class="badge">auto ${Math.round(e.conf * 100)}%</span>` : ''}${e.why ? `<span class="ev-why">${esc(e.why)}</span>` : ''}</span>
+        ${e.auto ? '<button title="Keep (confirm)" data-a="ok">✓</button>' : ''}<button title="${e.auto ? 'Not an event' : 'Delete'}" data-a="del">✕</button>`;
+      li.onclick = () => { video.currentTime = Math.max(0, e.t - 2); };
+      li.querySelectorAll('button').forEach((b) => (b.onclick = (ev) => {
+        ev.stopPropagation();
+        if (b.dataset.a === 'ok') {
+          S.project.events.push({ t: e.t, type: e.type, team: e.team, note: e.why });
+          S.project.events.sort((a, b2) => a.t - b2.t);
+        } else if (e.auto) {
+          S.project.dismissedEvents ||= [];
+          S.project.dismissedEvents.push(e.key);
+        } else {
+          const i = S.project.events.findIndex((m) => m.t === e.t && m.type === e.type && m.team === e.team);
+          if (i >= 0) S.project.events.splice(i, 1);
+        }
+        renderMatchTab();
+        renderClips();
+      }));
+      list.appendChild(li);
+    }
+    if (!evs.length) list.innerHTML = '<li class="hint">No events yet. Tag them above, or run analysis for auto-detection.</li>';
+  }
+
   // ---------- render loop ----------
   function overlayOpts() {
     return {
       boxes: $('ovBoxes').checked, ball: $('ovBall').checked, shape: $('ovShape').checked,
       offside: $('ovOffside').checked, pass: $('ovPass').checked, mini: $('ovMini').checked,
+      hud: $('ovScore').checked ? hudAt : null,
       calibPreview: performance.now() < calibPreviewUntil || !!S.calibClicks,
     };
   }
@@ -521,7 +727,16 @@ export function initMatchMode() {
     requestAnimationFrame(loop);
     if (!S.project || S.exporting || !$('view-match').classList.contains('active')) return;
     if (video.readyState < 2) return;
-    const snap = renderFrame(ctx, S, video.currentTime, overlayOpts(), cam);
+    const snap = viewMode === 'board' ? snapshot(S, video.currentTime) : renderFrame(ctx, S, video.currentTime, overlayOpts(), cam);
+    if (viewMode !== 'video') {
+      const { w, h, ctx: g } = hiDPI(boardCanvas);
+      if (w && h) {
+        const t = video.currentTime;
+        const info = $('ovScore').checked ? hudAt(t) : {};
+        info.approx = S.stats && (!snap.cal);
+        boardT = drawBoard(g, S, snap, t, w, h, boardState, info);
+      }
+    }
     if (!analyzing) {
       $('matchTime').textContent = `${fmtTimePrecise(video.currentTime)} / ${fmtTime(video.duration)}`;
       if (document.activeElement !== $('matchScrub')) $('matchScrub').value = Math.round((video.currentTime / video.duration) * 1000) || 0;
@@ -529,6 +744,7 @@ export function initMatchMode() {
     const now = performance.now();
     if (now - lastSideMini > 100) {
       lastSideMini = now;
+      if ($('ptab-match').classList.contains('active') && lastScoreKey !== `${hudAt(video.currentTime).score}|${Math.floor(video.currentTime)}`) renderMatchTab();
       const c = $('miniPitch');
       if (c.offsetParent) {
         const { w, h, ctx: g } = hiDPI(c);

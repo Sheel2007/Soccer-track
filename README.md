@@ -2,13 +2,33 @@
 
 Football video analysis that runs entirely in the browser. Upload your own clips (or use a camera) and get touch counts, player tracking, stats and broadcast-style telestration. No frames leave the device: models run locally through MediaPipe Tasks (WebGPU/WebGL, CPU fallback).
 
+## Setup: football models
+
+The football models (about 180 MB) are not in the repo. Build them once with
+[`models/convert.py`](models/convert.py), which downloads the original weights from Hugging Face
+([player](https://huggingface.co/martinjolif/yolo-football-player-detection),
+[ball](https://huggingface.co/martinjolif/yolo-football-ball-detection),
+[pitch](https://huggingface.co/martinjolif/yolo-football-pitch-detection)) and converts them to
+the ONNX files the app loads (`models/football-player.onnx`, `football-ball.onnx`,
+`football-pitch.onnx`). Needs Python 3.9+ and about 1 GB of downloads (PyTorch); takes a few minutes.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install ultralytics onnx onnxslim onnxconverter-common huggingface_hub
+python models/convert.py
+```
+
+The models are AGPL-3.0 (see `models/NOTICE.md`). Without them the app still runs and falls back
+to the general MediaPipe detector (no ball model or pitch landmarks, so tracking is much weaker).
+
 ## Run
 
 ```bash
-python3 -m http.server 5173 --bind 127.0.0.1
+python3 serve.py
 ```
 
-Open http://localhost:5173. Camera access needs `localhost` or HTTPS. First use downloads the models (~10–25 MB) from Google's MediaPipe model storage; after that the browser caches them.
+Open http://localhost:5173. (`serve.py` turns off browser caching so updates show on a normal reload; if you use another static server and don't see new features, hard-refresh with Cmd+Shift+R.) Camera access needs `localhost` or HTTPS. First use downloads the models (~10–25 MB) from Google's MediaPipe model storage; after that the browser caches them.
 
 ## Features
 
@@ -21,12 +41,19 @@ Open http://localhost:5173. Camera access needs `localhost` or HTTPS. First use 
 - Saves sessions to the **Progress** tab (daily totals chart + history table, kept in this browser)
 
 ### Match Studio
-- **Tracking:** samples the clip (5/10/15 fps) and detects people on overlapping tiles (wide shots). People whose feet are not on grass, or who have ad boards right beside them (crowd, bench, stewards), are ignored. An IoU/motion tracker that also compares shirt colours gives each player a stable ID
-- **Ball:** in wide broadcast shots the ball is only a few pixels, so it is found as a small, bright, compact blob on grass (pitch lines, boots, socks and ad-board edges are rejected), boosted where the neural detector agrees. A whole-clip path search then picks the most confident route the ball could physically travel and skips one-frame false hits
+- **Tracking:** samples the clip (5/10/15 fps) and detects people on overlapping tiles (wide shots). People whose feet are not on grass, or who have ad boards right beside them (crowd, bench, stewards), are ignored. An IoU/motion tracker that also compares shirt colours and cancels the camera's pan gives each player a stable ID
+- **Wide shots only:** a frame is analysed only when at least 40% of it is grass (HSV) and the players look small (median height ≤ 16% of the frame). Close-ups, replays and crowd shots are skipped and do not count towards stats
+- **Ball:** a dedicated ball model runs on every wide frame (plus the player model's ball class). After the whole clip is seen, `js/ball.js` cleans the candidates: far too big, fixed on screen while the camera pans (score bug, logos), or a pitch mark (penalty spot, centre spot) that stays at one place on the pitch with nobody near it most of the time. A Viterbi path search then picks one state per frame: a detection, "at this player's feet" (the ball is often hidden by the dribbler's legs, and white boots look like balls, so detections on a boot only count when nothing better fits), or unseen after a shot. Costs combine detector confidence, the ball's own motion in camera-pan-free pixels scaled by player height (so it follows zoom), and an explain-away term: a confident detection in open grass that the path ignores costs as much as its confidence. Short impossible excursions are pruned and gaps of up to 1 s inside one shot are filled. While analysing, the ball shown is a preview tracked over the last 3 s only; the final path, which also uses what happens next, replaces it when analysis finishes. No ball trail is drawn. On a labelled broadcast goal clip (640×360) the ball is within 15 px in 96% of checked frames at 10 fps (93% at 5 fps, 95% at 15 fps); on a 720p clip 93% within 20 px
 - **Teams:** chest colour per player (grass and skin pixels ignored), split into two teams with a trimmed 2-means that is not pulled by referees or goalkeepers. Players far from both team colours become "Referee / other". Override any player by hand, or merge IDs when tracking swaps
-- **Pitch calibration:** click 4 known points (full pitch, either penalty box, either half, or a custom rectangle). A homography maps pixels to metres. Once calibrated, people standing off the pitch (crowd, bench) are dropped
+- **Camera tracking:** the camera's pan between frames and hard cuts (replays, close-ups) are measured during analysis, so positions can be expressed relative to the pitch even while a broadcast camera follows play
+- **Pitch calibration:** click 4 known points (full pitch, either penalty box, either half, or a custom rectangle). A homography maps pixels to metres and follows the camera pan, so one calibration covers the whole camera shot until the next cut. Calibrate again after a cut if the clip has several shots. Once calibrated, people standing off the pitch (crowd, bench) are dropped
+- **Tactical board:** Video / Board / Split view (V). A top-down pitch with player chips in team colours, and the ball, synced to the video. Click a chip to open that player's card. Without calibration the board uses an approximate layout estimated from perspective (how player size changes with depth)
+- **Match events:** tag goals, shots, saves, corners, free kicks, fouls, offsides and cards at the current time (buttons or shortcuts). Auto-detection suggests events you can keep (✓) or remove (✕):
+  - on calibrated shots: **shots** (ball ≥ 50 km/h heading at goal from within 40 m), **shots on target**, and **goals** (ball arrives in the goal mouth at pace, then stays there or disappears)
+  - on any footage: **possible goal / big chance** when play near a goal is followed by a camera cut to close-ups or replays
+- **Match stats + scoreboard:** score, shots, on target, possession, passes, set pieces, fouls, cards, sprints and distance per team, counted up to the current moment. A score bug and a GOAL banner are drawn on the video (and burned into exports) and on the board
 - **Telestration:** arrow, line, cross arc (rises in real metres), freehand, text, ring that follows a player, zone shaded on the grass in correct perspective. Arrows and crosses show their ground distance in metres (estimated from player height when not calibrated). Each drawing lasts 3/5/10 s or the whole clip
-- **Overlays:** player IDs/names, ball trail, team shape (convex hulls), offside line at the second-deepest defender of the defending team, predict pass (top 3 teammates scored by distance and how clear the lane is of opponents), minipitch with dots, hulls, lanes and mirrored arrows
+- **Overlays:** player IDs/names, ball, team shape (convex hulls), offside line at the second-deepest defender of the defending team, predict pass (top 3 teammates scored by distance and how clear the lane is of opponents), minipitch with dots, hulls, lanes and mirrored arrows
 - **Player spotlight:** 1.5× camera follow, dimmed background, pulsing ring at the feet
 - **Player card:** distance, top speed, sprints (≥25 km/h for ≥1 s), high-intensity distance, touches, pass accuracy, passes received, balls won, pressing time, rating, 6-axis radar, heatmap and a written summary
 - **Team summary:** possession %, passes, distance, sprints, top speed
@@ -34,14 +61,27 @@ Open http://localhost:5173. Camera access needs `localhost` or HTTPS. First use 
 - **Export:** MP4 (or WebM) with overlays burned in. Original, 9:16 or 1:1 framing; the crop follows the spotlight player or the ball. Also exports player stats as CSV and the full project as JSON (send it with the video to another coach and they can import it)
 
 ### Shortcuts (Match Studio)
-`Space` play/pause · `,` `.` frame step · `M` marker · `S A L C F T R Z` tools · `Ctrl/Cmd+Z` undo · `Esc` cancel calibration
+`Space` play/pause · `,` `.` frame step · `M` marker · `V` video/board/split · `S A L C F T R Z` tools · `G` goal · `H` shot · `J` on target · `K` corner · `U` foul (Shift = other team) · `Ctrl/Cmd+Z` undo · `Esc` cancel calibration
+
+## Football models (default)
+Match analysis uses three football-trained YOLO models in `models/` (see `models/NOTICE.md`, AGPL-3.0):
+players / goalkeepers / referees, the ball, and 32 pitch landmarks. They run locally with
+onnxruntime-web: detection on the GPU (WebGPU), the pitch model on multi-threaded WebAssembly
+(its graph does not run correctly on WebGPU). The pitch landmarks calibrate each shot
+automatically at the start of each shot, after big pans or zooms and at least every 4 s (bad fits are rejected), so the board, distances and auto events use real pitch positions
+without clicking **Calibrate pitch**. Referees are kept out of the teams. Choose **General** in the
+model menu to use the older MediaPipe detector instead. `serve.py` sends cross-origin isolation
+headers so WebAssembly can use several threads; other static servers will be slower.
 
 ## Limitations
-- Calibration assumes a **fixed camera**. Panning or zooming broadcast footage breaks metric accuracy (overlays still draw in screen space). Per-frame auto-calibration is not implemented
+- Without calibration the board places players with a fitted camera model (tilt and zoom from player sizes, pans from camera tracking). Distances between players are reasonable, but the model assumes each shot starts looking at the centre of the pitch, so the whole picture can be shifted along the pitch. Use **Calibrate pitch** once per shot for exact positions
+- Calibration follows camera **pan**, but not **zoom**: if the broadcast zooms in or out a lot, calibrate again at that point. Cuts start a new shot that needs its own calibration
+- Auto goal/shot detection depends on ball tracking, which is hard in wide shots (the ball is a few pixels). Treat auto events as suggestions and confirm them. Without calibration only “possible goal” moments are suggested, and those need a camera cut after the chance (a clip that ends right after the goal gets a “shot” suggestion at most)
+- Full matches: at 10 fps analysis takes about 3 s of compute per second of video on an M-series Mac; 5 fps is about 40% faster with slightly lower ball accuracy (about 93% vs 96% on the goal test clip). 15 fps does not improve ball tracking and is slower. A 90-minute match at 5 fps takes a few hours, so leave the tab in front (the screen is kept awake while analysing) or analyse halves separately
 - Without calibration, distances and speeds are estimates based on player bounding-box height
 - Analysis speed depends on the GPU: roughly 1–3 s of compute per sampled frame with tiling on "Accurate". Use 5 fps or "Fast" for long clips
-- Possession and passes are inferred from which player is nearest the ball, so they are only as good as ball detection. Treat them as indicative
-- Ball tracking assumes a mostly white ball and a wide shot. In crowded goalmouth scrambles, or when the ball sits on a pitch line, it is often lost for a few frames
+- Possession: a player gains the ball when it stays within about half a player height of their feet for 0.3 s; the team keeps possession until an opponent gains it, and the clock stops after 3 s with nobody in control. Passes and possession are only as good as ball tracking and team colours, so treat them as indicative
+- Ball tracking needs a wide shot. In crowded goalmouth scrambles or long high balls the ball can be lost for more than 1 s; those frames stay empty rather than guessed
 - Goalkeepers are marked "other" because their kit differs from the outfield players. Assign them to their team in the player card if you want them in team stats
 - Real-time multi-coach editing is not included. Projects are shared as files instead
 - The touch counter was checked against synthetic motion. Tune sensitivity on real reps for each drill and camera angle
@@ -55,7 +95,14 @@ js/drills.js      drill definitions + TouchCounter state machine
 js/drillMode.js   drill counter UI
 js/history.js     saved drill sessions + progress chart
 js/tracker.js     multi-object tracker
-js/analysis.js    clip sampling, tiled detection, jersey colours, team clustering
+js/analysis.js    clip sampling, wide-shot filter, detection, auto pitch fits, jersey colours, team clustering
+js/ball.js        whole-clip ball tracking: candidate clean-up, Viterbi path, pruning, gap filling
+js/camera.js      camera pan + cut detection between sampled frames
+js/pitchmap.js    image ↔ pitch mapping per shot (pan-aware calibration, fitted camera-model fallback)
+js/yolo.js        football models: onnxruntime-web loading, letterbox, decoding, pitch landmark layout
+js/smoothing.js   per-track clean-up: robust height, feet position, smoothing in the pan-free frame
+js/board.js       tactical board view
+js/events.js      auto event detection, merging with tagged events, counters
 js/homography.js  4-point homography + calibration presets
 js/stats.js       metres, speeds, sprints, possession, passes, ratings, written summary
 js/render.js      broadcast view, telestration, offside, predict pass, minipitch

@@ -1,7 +1,8 @@
 // Draws the broadcast view: video, tracking overlays, telestration and the minipitch.
-import { applyH, PITCH } from './homography.js';
-import { sampleAt, makeToPitch, PLAYER_HEIGHT_M } from './stats.js';
-import { rgba } from './util.js';
+import { applyH, PITCH } from './homography.js?v=10';
+import { sampleAt, PLAYER_HEIGHT_M } from './stats.js?v=10';
+import { calibAt } from './pitchmap.js?v=10';
+import { rgba } from './util.js?v=10';
 
 const TEAM_OTHER = '#c9d1d9';
 
@@ -11,7 +12,7 @@ export function teamColor(S, team) {
 
 /** Players and ball visible at time t (interpolated across short gaps). */
 export function snapshot(S, t) {
-  const out = { players: [], ball: null };
+  const out = { t, players: [], ball: null, cal: S.project ? calibAt(S.project, t) : null };
   const st = S.stats;
   if (!st) return out;
   const fps = S.project.sampleFps || 10;
@@ -20,7 +21,7 @@ export function snapshot(S, t) {
     const pl = S.project.players[id];
     if (!pl) continue;
     const s = sampleAt(ser, t, 1.0, tol);
-    if (s) out.players.push({ id: +id, x: s.x, y: s.y, w: s.w, h: s.h, fx: s.x, fy: s.y + s.h / 2, team: pl.team });
+    if (s) out.players.push({ id: +id, x: s.x, y: s.y, w: s.w, h: s.h, fx: s.x, fy: s.y + s.h / 2, mx: s.mx, my: s.my, team: pl.team });
   }
   out.ball = sampleAt(st.series.ball, t, 0.8, tol);
   return out;
@@ -37,8 +38,8 @@ export function pxPerMetre(snap, x, y, fallback) {
 
 /** Ground distance in metres between two image points. */
 export function groundDistance(S, snap, a, b) {
-  if (S.project.calib?.H) {
-    const pa = applyH(S.project.calib.H, a), pb = applyH(S.project.calib.H, b);
+  if (snap.cal) {
+    const pa = applyH(snap.cal.H, a), pb = applyH(snap.cal.H, b);
     return { m: Math.hypot(pa[0] - pb[0], pa[1] - pb[1]), approx: false };
   }
   const ppm = pxPerMetre(snap, (a[0] + b[0]) / 2, (a[1] + b[1]) / 2, null);
@@ -46,7 +47,7 @@ export function groundDistance(S, snap, a, b) {
   return { m: Math.hypot(a[0] - b[0], a[1] - b[1]) / ppm, approx: true };
 }
 
-const toImg = (S, p) => applyH(S.project.calib.Hinv, p);
+const toImg = (cal, p) => applyH(cal.Hinv, p);
 
 /**
  * Render one frame.
@@ -82,7 +83,7 @@ export function renderFrame(ctx, S, t, opts, cam) {
   const lw = Math.max(2, W / 640);
   const font = Math.max(12, Math.round(W / 90));
 
-  if (opts.calibPreview && S.project.calib?.Hinv) drawPitchLines(ctx, S, lw);
+  if (opts.calibPreview && snap.cal) drawPitchLines(ctx, snap.cal, lw);
   if (S.liveFrame) drawLive(ctx, S.liveFrame, lw, font);
 
   if (S.stats) {
@@ -122,7 +123,46 @@ export function renderFrame(ctx, S, t, opts, cam) {
     const mw = Math.round(W * 0.24), mh = Math.round((mw * PITCH.width) / PITCH.length);
     drawMiniPitch(ctx, S, snap, W - mw - W * 0.015, H - mh - W * 0.015, mw, mh, t);
   }
+  if (opts.hud && S.project) drawVideoHud(ctx, S, opts.hud(t), W, H);
   return snap;
+}
+
+/** Broadcast-style score bug (top-left) and a goal banner. */
+function drawVideoHud(ctx, S, info, W, H) {
+  const fs = Math.max(12, Math.round(H / 32));
+  const pad = fs * 0.45;
+  ctx.save();
+  ctx.font = `800 ${fs}px Inter, system-ui, sans-serif`;
+  ctx.textBaseline = 'middle';
+  const [t0, t1] = S.project.teams;
+  const parts = [
+    { text: t0.name.slice(0, 3).toUpperCase(), bar: t0.color },
+    { text: `${info.score[0]}-${info.score[1]}`, score: true },
+    { text: t1.name.slice(0, 3).toUpperCase(), bar: t1.color },
+    { text: info.clock, clock: true },
+  ];
+  let x = W * 0.02;
+  const y = H * 0.035;
+  const h = fs * 1.6;
+  for (const p of parts) {
+    const w = ctx.measureText(p.text).width + pad * 2;
+    ctx.fillStyle = p.score ? '#f4f6f8' : p.clock ? 'rgba(45,212,191,.92)' : 'rgba(6,10,16,.85)';
+    ctx.fillRect(x, y, w, h);
+    if (p.bar) { ctx.fillStyle = p.bar; ctx.fillRect(x, y + h - fs * 0.18, w, fs * 0.18); }
+    ctx.fillStyle = p.score ? '#06101a' : p.clock ? '#04211d' : '#fff';
+    ctx.fillText(p.text, x + pad, y + h / 2);
+    x += w;
+  }
+  if (info.banner) {
+    const bs = Math.round(H / 9);
+    ctx.font = `900 ${bs}px Inter, system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(6,10,16,.6)';
+    ctx.fillRect(0, H / 2 - bs * 0.75, W, bs * 1.5);
+    ctx.fillStyle = info.banner.color || '#ffd23f';
+    ctx.fillText(info.banner.text, W / 2, H / 2);
+  }
+  ctx.restore();
 }
 
 function annAlpha(a, t) {
@@ -175,15 +215,6 @@ export function drawFootRing(ctx, x, y, w, color, lw, t) {
 }
 
 function drawBall(ctx, S, t, b, lw) {
-  const trail = S.stats.series.ball.filter((p) => p.t <= t && p.t >= t - 1.5);
-  if (trail.length > 1) {
-    for (let i = 1; i < trail.length; i++) {
-      if (trail[i].t - trail[i - 1].t > 0.5) continue;
-      ctx.strokeStyle = `rgba(255,210,63,${(0.15 + 0.7 * (1 - (t - trail[i].t) / 1.5)).toFixed(2)})`;
-      ctx.lineWidth = lw * 1.5;
-      ctx.beginPath(); ctx.moveTo(trail[i - 1].x, trail[i - 1].y); ctx.lineTo(trail[i].x, trail[i].y); ctx.stroke();
-    }
-  }
   ctx.strokeStyle = '#ffd23f';
   ctx.lineWidth = lw;
   ctx.beginPath();
@@ -233,9 +264,8 @@ export function possessionTeam(snap) {
 }
 
 export function offsideX(S, snap, team) {
-  const Hm = S.project.calib?.H;
-  if (!Hm) return null;
-  const xs = snap.players.filter((p) => p.team === team).map((p) => applyH(Hm, [p.fx, p.fy])[0]);
+  if (!snap.cal) return null;
+  const xs = snap.players.filter((p) => p.team === team).map((p) => applyH(snap.cal.H, [p.fx, p.fy])[0]);
   if (xs.length < 2) return null;
   const homeRight = S.project.homeAttacksRight;
   const defendsLeft = team === 0 ? homeRight : !homeRight;
@@ -244,13 +274,13 @@ export function offsideX(S, snap, team) {
 }
 
 function drawOffside(ctx, S, snap, lw, font) {
-  if (!S.project.calib?.Hinv) return;
+  if (!snap.cal) return;
   const poss = possessionTeam(snap);
   const defending = poss === null ? [0, 1] : [1 - poss];
   for (const k of defending) {
     const x = offsideX(S, snap, k);
     if (x == null) continue;
-    const a = toImg(S, [x, 0]), b = toImg(S, [x, PITCH.width]);
+    const a = toImg(snap.cal, [x, 0]), b = toImg(snap.cal, [x, PITCH.width]);
     ctx.strokeStyle = teamColor(S, k);
     ctx.lineWidth = lw * 1.5;
     ctx.setLineDash([14, 8]);
@@ -264,8 +294,8 @@ function drawOffside(ctx, S, snap, lw, font) {
 export function predictPasses(S, snap, selId) {
   const me = snap.players.find((p) => p.id === selId);
   if (!me || me.team === 2) return [];
-  const tp = makeToPitch(S.project.calib, S.project.W, S.project.H);
-  const toM = (p) => (tp.calibrated ? tp.fn(p.fx, p.fy) : [p.fx / (p.h / PLAYER_HEIGHT_M), p.fy / (p.h / PLAYER_HEIGHT_M)]);
+  const tp = { calibrated: !!snap.cal };
+  const toM = (p) => (tp.calibrated ? applyH(snap.cal.H, [p.fx, p.fy]) : [p.fx / (p.h / PLAYER_HEIGHT_M), p.fy / (p.h / PLAYER_HEIGHT_M)]);
   const m = toM(me);
   const opps = snap.players.filter((p) => p.team !== me.team && p.team !== 2).map(toM);
   const opts = [];
@@ -340,7 +370,7 @@ function drawAnnotation(ctx, S, snap, a, lw, font, alpha) {
       if (name) label(ctx, name, p.fx, p.fy + p.w * 0.6 + font, font, '#000', a.color, true);
     }
   } else if (a.type === 'zone') {
-    const quad = zoneQuad(S, a.p1, a.p2);
+    const quad = zoneQuad(snap.cal, a.p1, a.p2);
     ctx.globalAlpha = alpha * 0.28;
     ctx.beginPath(); quad.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.closePath(); ctx.fill();
     ctx.globalAlpha = alpha;
@@ -351,8 +381,7 @@ function drawAnnotation(ctx, S, snap, a, lw, font, alpha) {
 }
 
 /** Zone drawn as a rectangle on the grass (perspective-correct when calibrated). */
-export function zoneQuad(S, p1, p2) {
-  const c = S.project.calib;
+export function zoneQuad(c, p1, p2) {
   if (c?.H) {
     const a = applyH(c.H, p1), b = applyH(c.H, p2);
     return [[a[0], a[1]], [b[0], a[1]], [b[0], b[1]], [a[0], b[1]]].map((p) => applyH(c.Hinv, p));
@@ -437,12 +466,12 @@ const PITCH_LINES = (() => {
   return segs;
 })();
 
-function drawPitchLines(ctx, S, lw) {
+function drawPitchLines(ctx, cal, lw) {
   ctx.strokeStyle = 'rgba(255,210,63,.85)';
   ctx.lineWidth = lw;
   for (const seg of PITCH_LINES) {
     ctx.beginPath();
-    seg.forEach((p, i) => { const q = toImg(S, p); i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1]); });
+    seg.forEach((p, i) => { const q = toImg(cal, p); i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1]); });
     ctx.stroke();
   }
 }
@@ -465,54 +494,57 @@ export function drawMiniPitch(ctx, S, snap, x, y, w, h, t) {
   ctx.globalAlpha = 0.92;
   drawPitch(ctx, x, y, w, h);
   ctx.globalAlpha = 1;
-  const tp = makeToPitch(S.project.calib, S.project.W, S.project.H);
   const sx = w / PITCH.length, sy = h / PITCH.width;
-  const map = (px, py) => {
-    const [mx, my] = tp.fn(px, py);
-    return [x + Math.max(-2, Math.min(PITCH.length + 2, mx)) * sx, y + Math.max(-2, Math.min(PITCH.width + 2, my)) * sy];
-  };
+  const toBoard = (mx, my) => [x + Math.max(-2, Math.min(PITCH.length + 2, mx)) * sx, y + Math.max(-2, Math.min(PITCH.width + 2, my)) * sy];
+  const cal = snap.cal;
+  const map = (px, py) => (cal ? toBoard(...applyH(cal.H, [px, py])) : null);
+  const at = (p) => (p.mx != null ? toBoard(p.mx, p.my) : null);
   ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
   // Team hulls
   for (const k of [0, 1]) {
-    const pts = snap.players.filter((p) => p.team === k).map((p) => map(p.fx, p.fy));
+    const pts = snap.players.filter((p) => p.team === k).map(at).filter(Boolean);
     if (pts.length < 3) continue;
     const hl = hull(pts);
     ctx.fillStyle = rgba(teamColor(S, k), 0.18);
     ctx.beginPath(); hl.forEach(([a, b], i) => (i ? ctx.lineTo(a, b) : ctx.moveTo(a, b))); ctx.closePath(); ctx.fill();
   }
-  // Pitch-mirrored drawings
-  for (const a of S.project.annotations) {
-    if (annAlpha(a, t) <= 0 || !['arrow', 'line', 'cross'].includes(a.type)) continue;
-    const p1 = map(...a.p1), p2 = map(...a.p2);
-    ctx.strokeStyle = a.color; ctx.fillStyle = a.color; ctx.lineWidth = Math.max(1.5, w / 160);
-    ctx.beginPath(); ctx.moveTo(...p1); ctx.lineTo(...p2); ctx.stroke();
-    if (a.type !== 'line') arrowHead(ctx, ...p1, ...p2, w / 40);
+  // Pitch-mirrored drawings (need a calibration to place image points on the pitch)
+  if (cal) {
+    for (const a of S.project.annotations) {
+      if (annAlpha(a, t) <= 0 || !['arrow', 'line', 'cross'].includes(a.type)) continue;
+      const p1 = map(...a.p1), p2 = map(...a.p2);
+      ctx.strokeStyle = a.color; ctx.fillStyle = a.color; ctx.lineWidth = Math.max(1.5, w / 160);
+      ctx.beginPath(); ctx.moveTo(...p1); ctx.lineTo(...p2); ctx.stroke();
+      if (a.type !== 'line') arrowHead(ctx, ...p1, ...p2, w / 40);
+    }
   }
   if (S.selected != null) {
     const me = snap.players.find((p) => p.id === S.selected);
-    if (me) {
+    if (me && at(me)) {
       for (const o of predictPasses(S, snap, S.selected)) {
+        if (!at(o.p)) continue;
         ctx.strokeStyle = 'rgba(45,212,191,.8)'; ctx.setLineDash([4, 3]); ctx.lineWidth = Math.max(1, w / 220);
-        ctx.beginPath(); ctx.moveTo(...map(me.fx, me.fy)); ctx.lineTo(...map(o.p.fx, o.p.fy)); ctx.stroke(); ctx.setLineDash([]);
+        ctx.beginPath(); ctx.moveTo(...at(me)); ctx.lineTo(...at(o.p)); ctx.stroke(); ctx.setLineDash([]);
       }
     }
   }
   const r = Math.max(3, w / 75);
   for (const p of snap.players) {
-    const [px, py] = map(p.fx, p.fy);
+    const q = at(p);
+    if (!q) continue;
     ctx.fillStyle = teamColor(S, p.team);
-    ctx.beginPath(); ctx.arc(px, py, p.id === S.selected ? r * 1.5 : r, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(q[0], q[1], p.id === S.selected ? r * 1.5 : r, 0, Math.PI * 2); ctx.fill();
     if (p.id === S.selected) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke(); }
   }
-  if (snap.ball) {
-    const [bx, by] = map(snap.ball.x, snap.ball.y);
+  if (snap.ball?.mx != null) {
+    const [bx, by] = toBoard(snap.ball.mx, snap.ball.my);
     ctx.fillStyle = '#ffd23f';
     ctx.beginPath(); ctx.arc(bx, by, r * 0.75, 0, Math.PI * 2); ctx.fill();
   }
   ctx.restore();
   ctx.strokeStyle = 'rgba(255,255,255,.4)';
   ctx.strokeRect(x, y, w, h);
-  if (!tp.calibrated) {
+  if (!cal) {
     ctx.fillStyle = 'rgba(255,255,255,.75)';
     ctx.font = `600 ${Math.max(9, Math.round(w / 28))}px Inter, sans-serif`;
     ctx.fillText('approx. – calibrate for true positions', x + 4, y + h - 5);

@@ -6,7 +6,7 @@
   <title>Pitchside Lab</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="css/styles.css" />
+  <link rel="stylesheet" href="css/styles.css?v=10" />
 </head>
 <body>
   <header class="topbar">
@@ -103,6 +103,7 @@
         <span class="spacer"></span>
         <button class="btn" id="calibBtn">Calibrate pitch</button>
       </div>
+      <div class="stage-row" id="stageRow" data-view="video">
       <div class="stage" id="matchStage">
         <canvas id="matchCanvas"></canvas>
         <div class="empty" id="matchEmpty">
@@ -114,6 +115,10 @@
         <div class="progress hidden" id="analyzeProgress"><div class="bar"><i></i></div><span></span><button class="btn ghost" id="analyzeCancel">Stop</button></div>
         <div class="calib-help hidden" id="calibHelp"></div>
       </div>
+      <div class="stage board-stage" id="boardStage">
+        <canvas id="boardCanvas"></canvas>
+      </div>
+      </div>
       <div class="transport">
         <button class="btn" id="matchPlay">Play</button>
         <button class="btn ghost" id="stepBack" title="Back 1 frame (,)">‹</button>
@@ -122,11 +127,17 @@
         <div class="scrub"><input type="range" id="matchScrub" min="0" max="1000" value="0" /><div class="marks" id="clipMarks"></div></div>
         <select id="matchRate"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select>
         <button class="btn" id="bookmarkBtn" title="Add clip marker (M)">+ Marker</button>
+        <div class="seg view-seg" id="viewSeg" title="Switch view (V)">
+          <button class="active" data-mview="video">Video</button>
+          <button data-mview="board">Board</button>
+          <button data-mview="split">Split</button>
+        </div>
       </div>
     </div>
     <aside class="panel" id="matchPanel">
       <div class="seg" id="matchTabs">
         <button class="active" data-ptab="analysis">Analysis</button>
+        <button data-ptab="match">Match</button>
         <button data-ptab="player">Player</button>
         <button data-ptab="clips">Clips</button>
         <button data-ptab="export">Export</button>
@@ -136,8 +147,8 @@
         <div class="field">
           <label>Tracking</label>
           <div class="row">
-            <select id="sampleFps"><option value="5">5 fps</option><option value="10" selected>10 fps</option><option value="15">15 fps</option></select>
-            <select id="matchModel"><option value="detLite0">Fast</option><option value="detLite2" selected>Accurate</option></select>
+            <select id="sampleFps" title="Frames analysed per second of video. 10 fps tracks the ball best; 5 fps takes about 40% less time (good for full matches)."><option value="5">5 fps · full matches</option><option value="10" selected>10 fps · best ball</option><option value="15">15 fps</option></select>
+            <select id="matchModel"><option value="football" selected>Football models</option><option value="detLite2">General (accurate)</option><option value="detLite0">General (fast)</option></select>
             <button class="btn primary" id="analyzeBtn" disabled>Analyse clip</button>
           </div>
           <p class="hint" id="analyzeInfo">Upload a clip first.</p>
@@ -146,11 +157,12 @@
           <label>Overlays</label>
           <div class="chips">
             <label class="chk"><input type="checkbox" id="ovBoxes" checked /> Player IDs</label>
-            <label class="chk"><input type="checkbox" id="ovBall" checked /> Ball trail</label>
+            <label class="chk"><input type="checkbox" id="ovBall" checked /> Ball</label>
             <label class="chk"><input type="checkbox" id="ovShape" /> Team shape</label>
             <label class="chk"><input type="checkbox" id="ovOffside" /> Offside line</label>
             <label class="chk"><input type="checkbox" id="ovPass" checked /> Predict pass</label>
             <label class="chk"><input type="checkbox" id="ovMini" checked /> Minipitch</label>
+            <label class="chk"><input type="checkbox" id="ovScore" checked /> Scoreboard</label>
           </div>
         </div>
         <div class="field">
@@ -171,6 +183,32 @@
         <div class="field">
           <label>Minipitch</label>
           <canvas id="miniPitch" class="mini"></canvas>
+        </div>
+      </div>
+
+      <div class="ptab" id="ptab-match">
+        <div class="scorebox" id="scoreBox">
+          <div class="sb-team"><i id="sbDot0"></i><span id="sbName0">Home</span></div>
+          <div class="sb-score"><b id="sbScore0">0</b><span>–</span><b id="sbScore1">0</b></div>
+          <div class="sb-team right"><span id="sbName1">Away</span><i id="sbDot1"></i></div>
+        </div>
+        <p class="hint" id="sbHint">Score and counts up to the current moment of the video.</p>
+        <div class="field">
+          <label>Match stats</label>
+          <div id="matchStats" class="summary hint">Run analysis to see stats.</div>
+        </div>
+        <div class="field">
+          <label>Tag an event at the current time</label>
+          <div class="row tag-team">
+            <div class="seg" id="tagTeam"><button class="active" data-team="0">Home</button><button data-team="1">Away</button></div>
+          </div>
+          <div class="tag-grid" id="tagGrid"></div>
+          <p class="hint">Shortcuts: G goal · H shot · J on target · K corner · U foul · Shift+key tags the other team.</p>
+        </div>
+        <div class="field">
+          <label>Events <span class="hint" id="evCount"></span></label>
+          <ul id="eventList" class="clips events"></ul>
+          <p class="hint">Auto-detected events are marked <span class="badge">auto</span>. ✓ keeps one, ✕ removes it. Goals and shots are detected from ball speed and position on calibrated shots; without calibration only “possible goal” moments are suggested (cut to close-ups/replays after play near a goal).</p>
         </div>
       </div>
 
@@ -247,6 +285,6 @@
     </form>
   </dialog>
 
-  <script type="module" src="js/main.js"></script>
+  <script type="module" src="js/main.js?v=10"></script>
 </body>
 </html>

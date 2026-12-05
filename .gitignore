@@ -1,0 +1,18 @@
+# Test footage (broadcast clips are copyrighted, and large)
+*.mp4
+*.mov
+*.webm
+testclips/
+
+# OS / editor / Python
+.DS_Store
+__pycache__/
+*.pyc
+
+# Claude Code local settings
+.claude/settings.local.json
+
+# Football models: too big for GitHub (and AGPL). Build them with models/convert.py
+models/*.onnx
+models/_build_*/
+.venv/

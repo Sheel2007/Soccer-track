@@ -11,7 +11,7 @@ export function fmtTime(s) {
 }
 
 export function fmtTimePrecise(s) {
-  return `${fmtTime(s)}.${String(Math.floor((s % 1) * 10))}`;
+  return `${fmtTime(s)}.${String(Math.floor((s % 1) * 10 + 1e-6) % 10)}`;
 }
 
 export function download(name, data, type = 'application/json') {
@@ -76,4 +76,22 @@ export async function ensureDuration(video) {
   });
   video.currentTime = 0;
   await new Promise((r) => (video.onseeked = () => { video.onseeked = null; r(); }));
+}
+
+/**
+ * Keep a canvas as large as its container allows while preserving its aspect ratio.
+ * The canvas keeps its pixel size (video resolution); only its displayed size changes,
+ * so pointer maths based on getBoundingClientRect stays correct.
+ */
+export function fitCanvas(canvas, box) {
+  const fit = () => {
+    const W = canvas.width, H = canvas.height;
+    const bw = box.clientWidth, bh = box.clientHeight;
+    if (!W || !H || !bw || !bh) return;
+    const s = Math.min(bw / W, bh / H);
+    canvas.style.width = `${Math.floor(W * s)}px`;
+    canvas.style.height = `${Math.floor(H * s)}px`;
+  };
+  new ResizeObserver(fit).observe(box);
+  return fit;
 }

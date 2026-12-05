@@ -1,12 +1,13 @@
-import { getDetector, getPose, detectBall, POSE_EDGES } from './vision.js';
-import { DRILLS, TouchCounter } from './drills.js';
-import { saveSession } from './history.js';
-import { setStatus, fmtTime, ensureDuration } from './util.js';
+import { getDetector, getPose, detectBall, POSE_EDGES } from './vision.js?v=10';
+import { DRILLS, TouchCounter } from './drills.js?v=10';
+import { saveSession } from './history.js?v=10';
+import { setStatus, fmtTime, ensureDuration, fitCanvas } from './util.js?v=10';
 
 const $ = (id) => document.getElementById(id);
 
 export function initDrillMode() {
   const canvas = $('drillCanvas');
+  const refit = fitCanvas(canvas, $('drillStage'));
   const ctx = canvas.getContext('2d');
   const video = document.createElement('video');
   video.playsInline = true;
@@ -84,6 +85,7 @@ export function initDrillMode() {
     $('drillEmpty').classList.add('hidden');
     canvas.width = video.videoWidth;
     canvas.height = video.videoHeight;
+    refit();
     resetAll();
     await loadModels();
     requestAnimationFrame(loop);

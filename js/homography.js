@@ -61,3 +61,41 @@ export const CAL_PRESETS = {
   rightHalf: { name: 'Right half (halfway + corners)', pts: () => [[52.5, 0], [105, 0], [105, 68], [52.5, 68]] },
   custom: { name: 'Custom rectangle (W × H m)', pts: (w, h) => [[0, 0], [w, 0], [w, h], [0, h]] },
 };
+
+/**
+ * Least-squares homography from n ≥ 4 point pairs (src → dst), with Hartley normalisation for
+ * numerical stability. Returns a 9-vector (H[8] = 1) or null.
+ */
+export function fitHomography(src, dst) {
+  if (src.length < 4) return null;
+  const norm = (pts) => {
+    const n = pts.length;
+    const mx = pts.reduce((s, p) => s + p[0], 0) / n, my = pts.reduce((s, p) => s + p[1], 0) / n;
+    const d = pts.reduce((s, p) => s + Math.hypot(p[0] - mx, p[1] - my), 0) / n || 1;
+    const k = Math.SQRT2 / d;
+    return { T: [k, 0, -k * mx, 0, k, -k * my, 0, 0, 1], p: pts.map(([x, y]) => [k * (x - mx), k * (y - my)]) };
+  };
+  const a = norm(src), b = norm(dst);
+  // Normal equations A^T A h = A^T r (h33 = 1).
+  const N = Array.from({ length: 8 }, () => new Array(8).fill(0)), r = new Array(8).fill(0);
+  const add = (row, v) => {
+    for (let i = 0; i < 8; i++) { r[i] += row[i] * v; for (let j = 0; j < 8; j++) N[i][j] += row[i] * row[j]; }
+  };
+  for (let i = 0; i < src.length; i++) {
+    const [x, y] = a.p[i], [u, v] = b.p[i];
+    add([x, y, 1, 0, 0, 0, -u * x, -u * y], u);
+    add([0, 0, 0, x, y, 1, -v * x, -v * y], v);
+  }
+  const h = gauss(N, r);
+  if (!h) return null;
+  const Hn = [...h, 1];
+  // Undo normalisation: H = Tb^-1 · Hn · Ta
+  const Tbi = invertH(b.T);
+  const mul = (A, B) => {
+    const C = new Array(9);
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) C[i * 3 + j] = A[i * 3] * B[j] + A[i * 3 + 1] * B[3 + j] + A[i * 3 + 2] * B[6 + j];
+    return C;
+  };
+  const H = mul(Tbi, mul(Hn, a.T));
+  return Math.abs(H[8]) < 1e-12 ? null : H.map((v) => v / H[8]);
+}

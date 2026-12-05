@@ -1,4 +1,6 @@
 // Multi-object tracker: greedy IoU + centre-distance association with constant-velocity prediction.
+// Camera motion is cancelled: predictions move with the pan (see camera.js), and velocities are
+// measured in pan-free pixels, so a fast pan neither breaks tracks nor reads as players running.
 
 function iou(a, b) {
   const ax0 = a.x - a.w / 2, ay0 = a.y - a.h / 2, ax1 = a.x + a.w / 2, ay1 = a.y + a.h / 2;
@@ -19,10 +21,23 @@ export class Tracker {
     this.minHits = minHits;
   }
 
-  update(dets) {
+  /** Forget all tracks (after a camera cut); IDs keep counting up. */
+  reset() {
+    this.tracks = [];
+    this.cam = null;
+  }
+
+  /**
+   * @param dets detections in screen pixels
+   * @param cam cumulative camera displacement [Dx, Dy] of this frame (pitch point: x - Dx fixed)
+   */
+  update(dets, cam = null) {
+    // Camera displacement since the previous frame.
+    const dx = cam && this.cam ? cam[0] - this.cam[0] : 0, dy = cam && this.cam ? cam[1] - this.cam[1] : 0;
+    if (cam) this.cam = [cam[0], cam[1]];
     // Predict.
     for (const t of this.tracks) {
-      t.pred = { x: t.box.x + t.vx, y: t.box.y + t.vy, w: t.box.w, h: t.box.h };
+      t.pred = { x: t.box.x + dx + t.vx, y: t.box.y + dy + t.vy, w: t.box.w, h: t.box.h };
     }
     const pairs = [];
     this.tracks.forEach((t, ti) =>
@@ -42,8 +57,8 @@ export class Tracker {
       usedT.add(p.ti);
       usedD.add(p.di);
       const t = this.tracks[p.ti], d = dets[p.di];
-      t.vx = 0.6 * t.vx + 0.4 * (d.x - t.box.x);
-      t.vy = 0.6 * t.vy + 0.4 * (d.y - t.box.y);
+      t.vx = 0.6 * t.vx + 0.4 * (d.x - t.box.x - dx);
+      t.vy = 0.6 * t.vy + 0.4 * (d.y - t.box.y - dy);
       t.box = { ...d };
       if (d.col) t.col = t.col ? t.col.map((v, j) => 0.8 * v + 0.2 * d.col[j]) : d.col;
       t.missed = 0;

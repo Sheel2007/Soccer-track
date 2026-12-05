@@ -1,7 +1,17 @@
 // Turns tracked boxes into positions (metres), per-player metrics, possession and passes.
-import { applyH, PITCH } from './homography.js';
+import { PITCH } from './homography.js?v=10';
+import { makeMapper, calibAt, PLAYER_HEIGHT_M } from './pitchmap.js?v=10';
+import { applyH } from './homography.js?v=10';
+import { cleanTrack, cleanBall } from './smoothing.js?v=10';
 
-export const PLAYER_HEIGHT_M = 1.8;
+export { PLAYER_HEIGHT_M };
+
+/** Ball within this many player heights of a player's feet = in reach (~1 m). */
+const REACH = 0.55;
+/** Control must hold this long (s) before a player is given the ball. */
+const CONTROL_S = 0.3;
+/** After this long (s) with nobody controlling the ball, possession time stops counting. */
+const LOOSE_S = 3;
 
 /** Build per-id time series and ball series from frames. */
 export function buildSeries(frames) {
@@ -14,7 +24,11 @@ export function buildSeries(frames) {
     }
     if (f.b) ball.push({ t: f.t, x: f.b[0], y: f.b[1], w: f.b[2], h: f.b[3] });
   }
-  return { players, ball };
+  // Remove detector jitter (see smoothing.js). Frames are sampled, so every t has its camera state.
+  const cams = new Map(frames.map((f) => [f.t, { cam: f.cam || [0, 0], seg: f.seg ?? 0 }]));
+  const camOf = (t) => cams.get(t) || { cam: [0, 0], seg: 0 };
+  for (const [id, s] of players) players.set(id, cleanTrack(s, camOf));
+  return { players, ball: cleanBall(ball, camOf) };
 }
 
 /** Binary-search a time series and interpolate across gaps up to maxGap seconds. */
@@ -36,40 +50,43 @@ export function sampleAt(series, t, maxGap, tol) {
   }
   const k = (t - a.t) / (b.t - a.t);
   const lerp = (p, q) => p + (q - p) * k;
-  return { t, x: lerp(a.x, b.x), y: lerp(a.y, b.y), w: lerp(a.w, b.w), h: lerp(a.h, b.h) };
-}
-
-/** Image foot point → metres. Calibrated: homography. Otherwise: approximate from frame proportions. */
-export function makeToPitch(calib, W, H) {
-  if (calib?.H) return { calibrated: true, fn: (x, y) => applyH(calib.H, [x, y]) };
-  return { calibrated: false, fn: (x, y) => [(x / W) * PITCH.length, (y / H) * PITCH.width] };
+  const out = { t, x: lerp(a.x, b.x), y: lerp(a.y, b.y), w: lerp(a.w, b.w), h: lerp(a.h, b.h) };
+  if (a.mx != null && b.mx != null) { out.mx = lerp(a.mx, b.mx); out.my = lerp(a.my, b.my); }
+  return out;
 }
 
 /** With a calibration, people whose feet fall well outside the pitch (crowd, bench) are ignored. */
-export function onPitchFilter(calib, margin = 3) {
-  if (!calib?.H) return () => true;
-  return (x, y) => {
-    const [mx, my] = applyH(calib.H, [x, y]);
+export function onPitchFilter(project, margin = 3) {
+  return (t, x, y) => {
+    const c = calibAt(project, t);
+    if (!c) return true;
+    const [mx, my] = applyH(c.H, [x, y]);
     return mx > -margin && mx < PITCH.length + margin && my > -margin && my < PITCH.width + margin;
   };
 }
 
 export function computeStats(project) {
-  const { players, calib, W, H } = project;
-  const onPitch = onPitchFilter(calib);
-  const frames = project.frames.map((f) => ({ ...f, p: f.p.filter(([, x, y, , h]) => onPitch(x, y + h / 2)) }));
+  const { players } = project;
+  const onPitch = onPitchFilter(project);
+  const frames = project.frames.map((f) => ({ ...f, p: f.p.filter(([, x, y, , h]) => onPitch(f.t, x, y + h / 2)) }));
   const fps = project.sampleFps || 10;
   const series = buildSeries(frames);
-  const toPitch = makeToPitch(calib, W, H);
+  const mapper = makeMapper(project);
+  // Board positions (metres; approximate where a shot is not calibrated).
+  for (const s of series.players.values()) for (const p of s) [p.mx, p.my] = mapper.map(p.t, p.x, p.y + p.h / 2) || [null, null];
+  for (const b of series.ball) [b.mx, b.my] = mapper.map(b.t, b.x, b.y) || [null, null];
+  const toPitch = { calibrated: mapper.calibrated };
   const teamOf = (id) => players[id]?.team ?? 0;
   const result = {};
 
   for (const [id, s] of series.players) {
     if (!players[id]) continue;
     // Positions in metres (feet). Without calibration, displacement uses player height as a ruler.
+    // Metric distances need a real calibration; elsewhere player height is the ruler, measured
+    // in pan-free pixels so camera motion is not counted as running.
     const pos = s.map((p) => {
-      const [mx, my] = toPitch.fn(p.x, p.y + p.h / 2);
-      return { t: p.t, mx, my, px: p.x, py: p.y + p.h / 2, mpp: PLAYER_HEIGHT_M / p.h };
+      const cam = frameCam(project, p.t);
+      return { t: p.t, mx: p.mx, my: p.my, real: !mapper.isApprox(p.t), seg: cam.seg, px: p.x - cam.cam[0], py: p.y + p.h / 2 - cam.cam[1], mpp: PLAYER_HEIGHT_M / p.h };
     });
     const sm = smooth(pos, 2);
     let dist = 0, top = 0, sprints = 0, sprintRun = 0, inSprint = false, highIntensity = 0;
@@ -77,8 +94,8 @@ export function computeStats(project) {
     for (let i = 1; i < sm.length; i++) {
       const a = sm[i - 1], b = sm[i];
       const dt = b.t - a.t;
-      if (dt <= 0 || dt > 0.6) { sprintRun = 0; inSprint = false; continue; }
-      const d = toPitch.calibrated
+      if (dt <= 0 || dt > 0.6 || a.seg !== b.seg) { sprintRun = 0; inSprint = false; continue; }
+      const d = a.real && b.real
         ? Math.hypot(b.mx - a.mx, b.my - a.my)
         : Math.hypot(b.px - a.px, b.py - a.py) * (a.mpp + b.mpp) / 2;
       const v = d / dt;
@@ -97,34 +114,47 @@ export function computeStats(project) {
     result[id] = {
       id: +id, team: teamOf(id), present, distance: dist, topSpeed: top, sprints, highIntensity,
       touches: 0, passes: 0, passesCompleted: 0, received: 0, interceptions: 0, pressureSec: 0, possessionSec: 0,
-      heat: pos.map((p) => [p.mx, p.my]),
+      heat: pos.filter((p) => p.mx != null).map((p) => [p.mx, p.my]),
     };
   }
 
-  // Possession: nearest player to the ball within reach.
+  // Possession (the rule broadcast-tracking pipelines use): the nearest player within reach of
+  // the ball (about half a body height from the feet, ~1 m) takes control once that has held for
+  // CONTROL_S. Inferred ball positions (ball hidden in a crowd) count too.
   const spells = [];
   const pressureStep = 1 / fps;
-  let cur = null, pending = null, pendingN = 0;
+  const confirmN = Math.max(2, Math.round(CONTROL_S * fps));
+  let cur = null, pending = null, pendingN = 0, pendingT0 = 0;
+  // Team possession: a team keeps the ball from the moment one of its players controls it until an
+  // opponent does. Not counted: frames outside the wide view, and loose-ball spells longer than
+  // LOOSE_S (ball out of play, or lost by the tracker).
+  const teamPoss = [0, 0];
+  let possTeam = null, lastControl = -Infinity;
   for (const f of frames) {
-    if (!f.b) continue;
-    const [bx, by] = f.b;
-    let best = null, bestD = Infinity, bestH = 0;
-    for (const [id, x, y, w, h] of f.p) {
-      if (!result[id] || teamOf(id) === 2) continue;
-      const fy = y + h / 2;
-      const d = Math.hypot(bx - x, by - fy) / h; // in player-heights
-      if (d < bestD) { bestD = d; best = id; bestH = h; }
+    let holder = null;
+    if (f.b) {
+      const [bx, by] = f.b;
+      let best = null, bestD = Infinity;
+      for (const [id, x, y, w, h] of f.p) {
+        if (!result[id] || teamOf(id) === 2) continue;
+        const fy = y + h / 2;
+        const d = Math.hypot(bx - x, by - fy) / h; // in player-heights
+        if (d < bestD) { bestD = d; best = id; }
+      }
+      holder = bestD < REACH ? best : null;
     }
-    const holder = bestD < 0.55 ? best : null;
     if (holder !== null) {
-      if (pending === holder) pendingN++; else { pending = holder; pendingN = 1; }
-      if (pendingN >= 2 && (!cur || cur.id !== holder)) {
-        cur = { id: holder, t0: f.t, t1: f.t };
+      if (pending === holder) pendingN++; else { pending = holder; pendingN = 1; pendingT0 = f.t; }
+      if (pendingN >= confirmN && (!cur || cur.id !== holder)) {
+        cur = { id: holder, t0: pendingT0, t1: f.t };
         spells.push(cur);
       } else if (cur && cur.id === holder) cur.t1 = f.t;
     }
+    const controlling = cur && cur.id === holder;
+    if (controlling) { possTeam = teamOf(holder); lastControl = f.t; }
+    if (possTeam !== null && f.wide !== false && f.t - lastControl <= LOOSE_S) teamPoss[possTeam] += 1 / fps;
     // Pressure on the ball carrier: opponents within ~2 player heights (~3.5 m).
-    if (cur && cur.id === holder) {
+    if (controlling) {
       const carrier = f.p.find((p) => p[0] === holder);
       if (carrier) {
         for (const [id, x, y, w, h] of f.p) {
@@ -136,14 +166,12 @@ export function computeStats(project) {
   }
 
   const passes = [];
-  const teamPoss = [0, 0];
   for (let i = 0; i < spells.length; i++) {
     const s = spells[i];
     const r = result[s.id];
     r.touches++;
     const dur = Math.max(1 / fps, s.t1 - s.t0 + 1 / fps);
     r.possessionSec += dur;
-    if (teamOf(s.id) < 2) teamPoss[teamOf(s.id)] += dur;
     const n = spells[i + 1];
     if (n && n.t0 - s.t1 <= 4) {
       const same = teamOf(n.id) === teamOf(s.id);
@@ -193,7 +221,7 @@ export function computeStats(project) {
     };
   });
 
-  return { players: result, spells, passes, team, calibrated: toPitch.calibrated, series };
+  return { players: result, spells, passes, team, calibrated: toPitch.calibrated, series, frames };
 }
 
 const clamp100 = (v) => Math.max(0, Math.min(100, Math.round(v * 100)));
@@ -202,10 +230,10 @@ function smooth(pos, k) {
   return pos.map((p, i) => {
     let mx = 0, my = 0, px = 0, py = 0, mpp = 0, n = 0;
     for (let j = Math.max(0, i - k); j <= Math.min(pos.length - 1, i + k); j++) {
-      if (Math.abs(pos[j].t - p.t) > 0.6) continue;
+      if (Math.abs(pos[j].t - p.t) > 0.6 || pos[j].seg !== p.seg) continue;
       mx += pos[j].mx; my += pos[j].my; px += pos[j].px; py += pos[j].py; mpp += pos[j].mpp; n++;
     }
-    return { t: p.t, mx: mx / n, my: my / n, px: px / n, py: py / n, mpp: mpp / n };
+    return { t: p.t, mx: mx / n, my: my / n, px: px / n, py: py / n, mpp: mpp / n, real: p.real, seg: p.seg };
   });
 }
 
@@ -226,4 +254,15 @@ export function playerRead(r, name, stats) {
   if (weak.length) lines.push(`Low ${weak.join(', ')} in this sample – review whether that was role-driven or a coaching point.`);
   if (r.present < 15) lines.push('Short tracking window: treat these numbers as indicative only.');
   return lines.join(' ');
+}
+
+const camCache = new WeakMap();
+/** Camera state of the sampled frame at time t (frames are sampled, so t matches exactly). */
+function frameCam(project, t) {
+  let m = camCache.get(project.frames);
+  if (!m) {
+    m = new Map(project.frames.map((f) => [f.t, { cam: f.cam || [0, 0], seg: f.seg ?? 0 }]));
+    camCache.set(project.frames, m);
+  }
+  return m.get(t) || { cam: [0, 0], seg: 0 };
 }

@@ -1,6 +1,10 @@
 // Offline clip analysis: samples frames, detects players + ball, tracks IDs, samples jersey colours.
-import { getDetector, toBox } from './vision.js';
-import { Tracker } from './tracker.js';
+import { getDetector, toBox } from './vision.js?v=10';
+import { Tracker } from './tracker.js?v=10';
+import { CameraTracker } from './camera.js?v=10';
+import { getModel, detect, pitchKeypoints, PLAYER_CLASSES } from './yolo.js?v=10';
+import { homographyFromKeypoints, fitDisagreement } from './pitchmap.js?v=10';
+import { trackBall } from './ball.js?v=10';
 
 function seek(video, t) {
   return new Promise((resolve) => {
@@ -81,10 +85,51 @@ function onGrass(img, W, H, p) {
 }
 
 /**
+ * Wide (main camera) shot test, after the rule broadcast tracking pipelines use: keep a frame only
+ * if most of it is grass and the players look small. Close-ups, low-angle replays, crowd
+ * and bench shots fail; analysing them only produces wrong positions, so they are skipped.
+ */
+/** Longest time (s) between two pitch-landmark fits within a shot. */
+const PITCH_MAX_S = 4;
+
+export const WIDE_SHOT = { grass: 0.4, playerHeight: 0.16 }; // share of frame; median height / frame height
+
+/** Grass in HSV: green hue, some saturation, not too dark. */
+function isGrassHsv(r, g, b) {
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+  if (mx < 35 || mx !== g || mx === mn) return false;
+  if ((mx - mn) / mx < 0.12) return false;
+  const hue = 60 * (2 + (b - r) / (mx - mn));
+  return hue >= 65 && hue <= 170;
+}
+
+/** Share of the frame that is grass (sampled on a ~100-column grid). */
+export function grassFraction(img, W, H) {
+  const step = Math.max(1, Math.round(W / 100));
+  let g = 0, n = 0;
+  for (let y = step >> 1; y < H; y += step) {
+    for (let x = step >> 1; x < W; x += step) {
+      const i = (y * W + x) * 4;
+      if (isGrassHsv(img[i], img[i + 1], img[i + 2])) g++;
+      n++;
+    }
+  }
+  return n ? g / n : 0;
+}
+
+/** Median person height over frame height (null with no people). */
+function playerScale(persons, H) {
+  if (!persons.length) return null;
+  const hs = persons.map((p) => p.h).sort((a, b) => a - b);
+  return hs[hs.length >> 1] / H;
+}
+
+/**
  * Classic ball finder for wide shots, where the ball is a few pixels across and the neural
  * detector barely fires: local luminance peaks that are bright, near-white, compact (not part
  * of a pitch line) and surrounded by grass. Returns candidates with a 0–1 quality.
  */
+const DIRS16 = Array.from({ length: 16 }, (_, k) => [Math.cos((k * Math.PI) / 8), Math.sin((k * Math.PI) / 8)]);
 const DIRS = Array.from({ length: 8 }, (_, k) => [Math.cos((k * Math.PI) / 8), Math.sin((k * Math.PI) / 8)]);
 
 export function findBallBlobs(img, W, H, refH, persons) {
@@ -122,6 +167,8 @@ export function findBallBlobs(img, W, H, refH, persons) {
       const lineThr = bg + contrast * 0.3;
       if (DIRS.some(([ux, uy]) => [R - 1, R + 1].every((d) =>
         Lmax(x + ux * d, y + uy * d) > lineThr && Lmax(x - ux * d, y - uy * d) > lineThr))) continue;
+      // Goal posts, line ends and net: a bright streak leaving the blob in one direction.
+      if (DIRS16.some(([ux, uy]) => [R + 1, 2 * R, 3 * R].every((d) => Lmax(x + ux * d, y + uy * d) > lineThr))) continue;
       let grass = 0;
       for (const [dx, dy] of outer) { const j = ((y + dy) * W + x + dx) * 4; if (isGrass(img[j], img[j + 1], img[j + 2])) grass++; }
       if (grass < 7) continue;
@@ -129,16 +176,26 @@ export function findBallBlobs(img, W, H, refH, persons) {
       const body = persons.some((p) => Math.abs(x - p.x) < p.w * 0.5 && y > p.y - p.h / 2 && y < p.y + p.h * 0.3);
       if (body) continue;
       const atFeet = persons.some((p) => Math.abs(x - p.x) < p.w * 0.7 && y >= p.y + p.h * 0.3 && y < p.y + p.h * 0.6);
+      // White socks and boots: a leg (no grass) runs straight up from the blob. A ball at a
+      // player's feet sits beside the boot, with grass above it on at least one side.
+      if (atFeet) {
+        const g = (dx, dy) => { const j = (Math.min(H - 1, Math.max(0, y + dy)) * W + Math.min(W - 1, Math.max(0, x + dx))) * 4; return isGrass(img[j], img[j + 1], img[j + 2]); };
+        if (!g(0, -R) && !g(0, -2 * R) && !g(-R, -R) && !g(R, -R)) continue;
+      }
       // Pitch edge: grass below but ad boards / goal frame above.
+      // Also catches kit of far-away players too small to be detected: shorts have a shirt above
+      // and legs below, a ball has grass on both sides.
       if (!atFeet) {
-        let above = 0;
-        for (const dx of [-R, 0, R]) {
-          const yy = y - 2 * R;
-          if (yy < 0) continue;
-          const j = (yy * W + Math.min(W - 1, Math.max(0, x + dx))) * 4;
-          if (isGrass(img[j], img[j + 1], img[j + 2])) above++;
-        }
-        if (above < 2) continue;
+        const grassRow = (yy) => {
+          if (yy < 0 || yy >= H) return 0;
+          let n = 0;
+          for (const dx of [-R, 0, R]) {
+            const j = (yy * W + Math.min(W - 1, Math.max(0, x + dx))) * 4;
+            if (isGrass(img[j], img[j + 1], img[j + 2])) n++;
+          }
+          return n;
+        };
+        if (grassRow(y - 2 * R) < 2 || grassRow(y - R) < 2 || grassRow(y + R) < 2) continue;
       }
       // The ball is nearly always within a few strides of someone.
       let nearest = Infinity;
@@ -159,11 +216,22 @@ export function findBallBlobs(img, W, H, refH, persons) {
 
 /**
  * @returns {Promise<{frames, players}>}
- * frames: [{t, p:[[id,x,y,w,h]], b:[x,y,w,h]|null}] in source video pixels.
+ * frames: [{t, p:[[id,x,y,w,h]], b:[x,y,w,h]|null, cam:[Dx,Dy], seg, mh, np}] in source video pixels.
  * players: {id: {color:[r,g,b], lab:[L,a,b], n}}
  */
-export async function analyzeVideo(video, { fps, model, tiled, onProgress, isCancelled }) {
-  const det = await getDetector({ model, categories: ['person', 'sports ball'], maxResults: 100, threshold: 0.1 });
+/** Seconds of recent frames the live ball preview is tracked over. */
+const PREVIEW_S = 3;
+
+export async function analyzeVideo(video, { fps, model, tiled, onProgress, isCancelled, pitchMaxS = PITCH_MAX_S }) {
+  // 'football': football-trained YOLO models (players/referee/ball, ball, pitch landmarks).
+  // Otherwise the general MediaPipe detector plus the classic ball finder.
+  const football = model === 'football';
+  const det = football ? null : await getDetector({ model, categories: ['person', 'sports ball'], maxResults: 100, threshold: 0.1 });
+  // One at a time: parallel loads race while the WebAssembly runtime initialises.
+  if (football) for (const n of ['player', 'ball', 'pitch']) await getModel(n);
+  const autoCalibs = []; // pitch homographies from detected landmarks, every 2 s and after cuts
+  let pitchRef = null, pitchRetry = 0, pitchFails = 0; // camera at the last fit; no try before; failures in a row
+  const roleVotes = new Map(); // track id → {player, goalkeeper, referee}
   const W = video.videoWidth, H = video.videoHeight;
   const work = document.createElement('canvas');
   work.width = W;
@@ -177,55 +245,171 @@ export async function analyzeVideo(video, { fps, model, tiled, onProgress, isCan
   const step = 1 / fps;
   const started = performance.now();
   let refH = H * 0.08;
+  const camera = new CameraTracker(W, H);
+  let wasSkipped = false, wasSkippedPitch = false;
+  let skipped = 0;
+  // Shot index: a new one at every camera cut and wherever the wide view starts or stops, so
+  // nothing (tracks, ball path, pan) is ever carried across a change of view.
+  let shot = 0, prevWide = true;
+  // A frame outside the wide view: kept on the timeline, but with nobody and no ball in it.
+  const skipFrame = (t, cam, grass) => {
+    wasSkipped = wasSkippedPitch = true;
+    skipped++;
+    if (prevWide) shot++;
+    prevWide = false;
+    cam.seg = shot;
+    ballCands.push({ cands: [], refH, seg: cam.seg, cam: [cam.cam[0], cam.cam[1]] });
+    frames.push({ t: +t.toFixed(3), p: [], b: null, cam: [r1(cam.cam[0]), r1(cam.cam[1])], seg: cam.seg, mh: r1(refH), np: 0, wide: false, g: +grass.toFixed(2) });
+    const frac = Math.min(1, (t + step) / dur);
+    const el = (performance.now() - started) / 1000;
+    onProgress?.(frac, el / frac - el, frames.at(-1));
+  };
+
+  // Time spent per stage (ms), reported with the result.
+  const prof = { seek: 0, frame: 0, players: 0, ball: 0, pitch: 0, rest: 0 };
+  let lapT = performance.now();
+  const lap = (k) => { const n = performance.now(); prof[k] += n - lapT; lapT = n; };
 
   for (let t = 0; t < dur; t += step) {
     if (isCancelled()) break;
+    lap('rest');
     await seek(video, Math.min(t, dur - 0.01));
+    lap('seek');
     wctx.drawImage(video, 0, 0, W, H);
+    const cam = camera.push(work);
+    // A cut (replay, close-up) breaks every track: positions on both sides are unrelated.
+    if (cam.cut) { tracker.reset(); shot++; }
     const img = wctx.getImageData(0, 0, W, H).data;
-    const dets = detectTiled(det, work, W, H, tiled);
     const minH = H * 0.025;
-    const persons = nms(dets.filter((d) => d.label === 'person' && d.score >= 0.3 && d.h > minH && d.h > d.w * 0.9))
-      .filter((p) => onGrass(img, W, H, p));
-    if (persons.length >= 3) {
-      const hs = persons.map((p) => p.h).sort((a, b) => a - b);
-      refH = hs[hs.length >> 1];
+    // Only the wide main-camera view is analysed (see WIDE_SHOT).
+    const grass = grassFraction(img, W, H);
+    lap('frame');
+    if (grass < WIDE_SHOT.grass) {
+      skipFrame(t, cam, grass);
+      continue;
+    }
+    let dets, persons;
+    if (football) {
+      dets = await detect('player', work, W, H, { labels: PLAYER_CLASSES, threshold: { player: 0.3, goalkeeper: 0.3, referee: 0.3, ball: 0.05 } });
+      persons = dets.filter((d) => d.label !== 'ball' && d.h > minH);
+    } else {
+      dets = detectTiled(det, work, W, H, tiled);
+      persons = nms(dets.filter((d) => d.label === 'person' && d.score >= 0.3 && d.h > minH && d.h > d.w * 0.9))
+        .filter((p) => onGrass(img, W, H, p));
+    }
+    lap('players');
+    const scale = playerScale(persons, H);
+    if (scale !== null && scale > WIDE_SHOT.playerHeight) {
+      skipFrame(t, cam, grass);
+      continue;
+    }
+    if (wasSkipped) tracker.reset(); // back from a close-up: positions on both sides are unrelated
+    wasSkipped = false;
+    if (!prevWide) shot++;
+    prevWide = true;
+    cam.seg = shot;
+    if (persons.length >= 3) refH = scale * H;
+    if (football) {
+      // The dedicated ball model sees small, blurred balls the player model misses.
+      for (const d of await detect('ball', work, W, H, { labels: ['ball'], threshold: 0.05, maxDet: 15 })) dets.push(d);
+      lap('ball');
+    }
+    // Pitch landmarks at the start of each shot, then again once the camera has panned or zoomed
+    // noticeably (the pan is followed in between, see pitchmap.js), and at least every PITCH_MAX_S.
+    const since = pitchRef ? t - pitchRef.t : Infinity;
+    const moved = pitchRef && ((since >= 1.5 - 1e-6 && Math.hypot(cam.cam[0] - pitchRef.cam[0], cam.cam[1] - pitchRef.cam[1]) > W * 0.3)
+      || (since >= 1 - 1e-6 && Math.abs(refH / pitchRef.refH - 1) > 0.15));
+    if (cam.cut || wasSkippedPitch) { pitchRetry = 0; pitchFails = 0; } // new view: look at once
+    if (football && t >= pitchRetry && (cam.cut || wasSkippedPitch || !pitchRef || pitchRef.seg !== cam.seg || moved || since >= pitchMaxS - 1e-6)) {
+      wasSkippedPitch = false;
+      const hc = homographyFromKeypoints(await pitchKeypoints(work, W, H), W, H);
+      const k = hc && { t: +t.toFixed(3), seg: cam.seg, cam: [cam.cam[0], cam.cam[1]], H: hc.H, Hinv: hc.Hinv, n: hc.n, err: +hc.err.toFixed(2) };
+      // Two fits of the same shot that disagree (camera not zooming): keep the better supported.
+      const prev = autoCalibs.at(-1);
+      let accept = !!k;
+      if (k && pitchRef && prev && prev.seg === k.seg && Math.abs(refH / pitchRef.refH - 1) < 0.15 && fitDisagreement(prev, k, W, H) > 5) {
+        const better = k.n > prev.n || (k.n === prev.n && k.err < prev.err);
+        if (better) autoCalibs.pop();
+        else { accept = false; pitchRef.t = t; } // keep the earlier fit; look again later
+      }
+      // No trustworthy fit here (too few landmarks in view): try again, less often each time.
+      if (!k) pitchRetry = t + Math.min(4, 0.5 * 2 ** pitchFails++) - 1e-6;
+      else pitchFails = 0;
+      if (k && accept) {
+        autoCalibs.push(k);
+        pitchRef = { t, seg: cam.seg, cam: [cam.cam[0], cam.cam[1]], refH };
+      }
+      lap('pitch');
     }
 
     // Ball candidates: bright compact blobs, boosted where the neural detector agrees.
     // The best physically consistent path is chosen after the pass (linkBall).
-    const cands = findBallBlobs(img, W, H, refH, persons);
-    for (const d of dets) {
-      if (d.label !== 'sports ball' || d.w > refH * 0.6 || d.h > refH * 0.6) continue;
-      const near = cands.find((c) => Math.hypot(c.x - d.x, c.y - d.y) < Math.max(d.w, d.h, 4));
-      if (near) near.q = Math.min(0.95, near.q + d.score);
+    let cands = findBallBlobs(img, W, H, refH, persons);
+    if (football) {
+      // Ball model and the player model's ball class first; classic blobs only fill in, weakly.
+      const mc = [];
+      for (const d of dets) {
+        if (d.label !== 'ball' || d.w > refH * 0.8) continue;
+        const near = mc.find((c) => Math.hypot(c.x - d.x, c.y - d.y) < Math.max(d.w, 4));
+        if (near) near.q = Math.min(0.97, Math.max(near.q, d.score) + 0.1);
+        else mc.push({ x: d.x, y: d.y, w: Math.max(3, d.w), h: Math.max(3, d.h), q: Math.min(0.95, d.score), model: true });
+      }
+      for (const c of cands) if (!mc.some((m) => Math.hypot(m.x - c.x, m.y - c.y) < refH * 0.3)) mc.push({ ...c, q: c.q * 0.35 });
+      cands = mc.sort((a, b) => b.q - a.q).slice(0, 25);
+    } else {
+      for (const d of dets) {
+        if (d.label !== 'sports ball' || d.w > refH * 0.6 || d.h > refH * 0.6) continue;
+        const near = cands.find((c) => Math.hypot(c.x - d.x, c.y - d.y) < Math.max(d.w, d.h, 4));
+        if (near) near.q = Math.min(0.95, near.q + d.score);
+      }
     }
-    ballCands.push({ cands, refH });
-
+    for (const c of cands) { c.u = c.x - cam.cam[0]; c.v = c.y - cam.cam[1]; }
     for (const p of persons) p.col = jerseyColor(img, W, H, p);
-    const tracked = tracker.update(persons);
+    const tracked = tracker.update(persons, cam.cam);
+    // Players' feet (pan-free) for the ball tracker: the ball is often hidden at someone's feet.
+    const feet = tracked.map((p) => ({ id: p.id, h: p.h, u: p.x - cam.cam[0], v: p.y + p.h / 2 - cam.cam[1] }));
+    ballCands.push({ cands, refH, seg: cam.seg, cam: [cam.cam[0], cam.cam[1]], players: feet });
     for (const tr of tracked) {
+      if (tr.label && tr.label !== 'person') {
+        const v = roleVotes.get(tr.id) || {};
+        v[tr.label] = (v[tr.label] || 0) + 1;
+        roleVotes.set(tr.id, v);
+      }
       const c = tr.col;
       if (!c) continue;
       const list = colorSamples.get(tr.id) || [];
       if (list.length < 300) list.push(c);
       colorSamples.set(tr.id, list);
     }
-    const best = cands.reduce((a, c) => (!a || c.q > a.q ? c : a), null);
+    // Live preview: the tracker run over the last few seconds (the most confident detection of a
+    // single frame is often a boot or the penalty spot). The final path is chosen after the pass.
+    const recent = [];
+    for (let k = ballCands.length - 1; k >= 0 && recent.length < Math.round(PREVIEW_S * fps) && ballCands[k].seg === cam.seg; k--) recent.unshift(ballCands[k]);
+    const best = recent.length >= 3 ? trackBall(recent, step, W).at(-1) : null;
     frames.push({
       t: +t.toFixed(3),
       p: tracked.map((p) => [p.id, r1(p.x), r1(p.y), r1(p.w), r1(p.h)]),
-      b: best && best.q > 0.35 ? [r1(best.x), r1(best.y), r1(best.w), r1(best.h)] : null, // live preview only
+      b: best ? [r1(best.x), r1(best.y), r1(best.w), r1(best.h)] : null, // live preview only
+      cam: [r1(cam.cam[0]), r1(cam.cam[1])], // cumulative pan (see camera.js)
+      seg: cam.seg, // shot index: increments at each cut
+      mh: r1(refH), // median player height (close-ups have huge players)
+      np: persons.length,
+      wide: true,
+      g: +grass.toFixed(2),
     });
     const frac = Math.min(1, (t + step) / dur);
     const el = (performance.now() - started) / 1000;
     onProgress?.(frac, el / frac - el, frames.at(-1));
   }
 
-  const path = linkBall(ballCands, step);
+  const path = trackBall(ballCands, step, W);
   frames.forEach((f, i) => {
     const b = path[i];
     f.b = b ? [r1(b.x), r1(b.y), r1(b.w), r1(b.h)] : null;
+    // Position inferred, not seen: between detections (blurred) or at the feet of the player
+    // hiding it.
+    if (b?.interp || b?.hidden) f.bi = 1;
+    else delete f.bi;
   });
 
   // Drop very short-lived IDs (detector noise).
@@ -238,60 +422,12 @@ export async function analyzeVideo(video, { fps, model, tiled, onProgress, isCan
     if (n < minFrames) continue;
     const s = colorSamples.get(id);
     const lab = s && s.length ? [0, 1, 2].map((k) => median(s.map((c) => c[k]))) : null;
-    players[id] = { n, lab, color: lab ? labToRgb(lab) : null, team: lab ? 0 : 2, name: '' };
+    const votes = roleVotes.get(id);
+    const role = votes ? Object.entries(votes).sort((a, b) => b[1] - a[1])[0][0] : null;
+    players[id] = { n, lab, color: lab ? labToRgb(lab) : null, team: lab ? 0 : 2, name: '', ...(role ? { role } : {}) };
   }
-  return { frames, players, ballCands };
-}
-
-/**
- * Pick one ball position per frame (or none) so the path is both confident and physically
- * plausible. Dynamic programming over candidates: a frame without a ball costs a fixed amount,
- * a candidate costs -ln(quality), moving faster than a kicked ball is forbidden, and starting a
- * new chain (a jump) costs extra. Lone false positives are therefore skipped.
- */
-export function linkBall(frames, dt) {
-  const NONE = -Math.log(0.15);
-  const RESTART = 2.2;
-  const MAX_GAP = Math.max(2, Math.round(0.6 / dt));
-  const n = frames.length;
-  const best = new Array(n).fill(Infinity);
-  const bestFrom = new Array(n).fill(null); // null = no ball in this frame, else candidate
-  for (let i = 0; i < n; i++) {
-    const prevBest = i ? best[i - 1] : 0;
-    for (const c of frames[i].cands) {
-      const em = -Math.log(Math.max(0.01, c.q));
-      c.cost = em + prevBest + RESTART;
-      c.back = null;
-      // Ball speed limit: ~20 player heights per second (≈36 m/s) plus camera pan.
-      const maxStep = frames[i].refH * 20 * dt;
-      for (let g = 1; g <= MAX_GAP && i - g >= 0; g++) {
-        for (const p of frames[i - g].cands) {
-          const d = Math.hypot(c.x - p.x, c.y - p.y);
-          const lim = maxStep * g;
-          if (d > lim) continue;
-          const cost = p.cost + em + 1.5 * (d / lim) ** 2 + (g - 1) * NONE;
-          if (cost < c.cost) { c.cost = cost; c.back = p; c.backFrame = i - g; }
-        }
-      }
-    }
-    best[i] = prevBest + NONE;
-    bestFrom[i] = null;
-    for (const c of frames[i].cands) if (c.cost < best[i]) { best[i] = c.cost; bestFrom[i] = c; }
-  }
-  const out = new Array(n).fill(null);
-  let i = n - 1;
-  while (i >= 0) {
-    let c = bestFrom[i];
-    if (!c) { i--; continue; }
-    // Follow a chain backwards until it was (re)started.
-    for (;;) {
-      out[i] = c;
-      if (!c.back) { i--; break; }
-      i = c.backFrame;
-      c = c.back;
-    }
-  }
-  return out;
+  for (const k in prof) prof[k] = Math.round(prof[k]);
+  return { frames, players, ballCands, autoCalibs, skipped, prof };
 }
 
 const r1 = (v) => Math.round(v * 10) / 10;
@@ -354,7 +490,8 @@ const dLab = (p, q) => Math.sqrt(0.35 * (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 
  */
 export function clusterTeams(players) {
   const all = Object.keys(players);
-  const ids = all.filter((id) => players[id].n >= 3 && (players[id].lab || players[id].color));
+  // Referees (from the football model) never belong to a team.
+  const ids = all.filter((id) => players[id].n >= 3 && (players[id].lab || players[id].color) && players[id].role !== 'referee');
   for (const id of all) if (!ids.includes(id)) players[id].team = 2;
   if (ids.length < 2) return;
   const pts = ids.map((id) => players[id].lab || rgbToLab(players[id].color)); // older projects only stored RGB

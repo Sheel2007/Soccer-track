@@ -1,5 +1,5 @@
-import { DRILLS } from './drills.js';
-import { storeGet, storeSet, fmtTime, hiDPI } from './util.js';
+import { DRILLS } from './drills.js?v=10';
+import { storeGet, storeSet, fmtTime, hiDPI } from './util.js?v=10';
 
 const KEY = 'pitchside.drillHistory';
 const $ = (id) => document.getElementById(id);
