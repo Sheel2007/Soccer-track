@@ -1,12 +1,12 @@
-import { analyzeVideo, clusterTeams } from './analysis.js?v=10';
-import { computeStats, playerRead } from './stats.js?v=10';
-import { solveHomography, invertH, CAL_PRESETS, PITCH } from './homography.js?v=10';
-import { renderFrame, snapshot, drawPitch, drawMiniPitch, label } from './render.js?v=10';
-import { detectEvents, mergedEvents, countEvents, EVENT_TYPES } from './events.js?v=10';
-import { drawBoard, hitBoard } from './board.js?v=10';
-import { camAt, calibrations } from './pitchmap.js?v=10';
-import { footballModelsAvailable } from './yolo.js?v=10';
-import { setStatus, fmtTime, fmtTimePrecise, download, hiDPI, rgba, ensureDuration, fitCanvas } from './util.js?v=10';
+import { analyzeVideo, clusterTeams } from './analysis.js?v=15';
+import { computeStats, playerRead } from './stats.js?v=15';
+import { solveHomography, invertH, CAL_PRESETS, PITCH } from './homography.js?v=15';
+import { renderFrame, snapshot, drawPitch, drawMiniPitch, label } from './render.js?v=15';
+import { detectEvents, mergedEvents, countEvents, EVENT_TYPES } from './events.js?v=15';
+import { drawBoard, hitBoard } from './board.js?v=15';
+import { camAt, calibrations } from './pitchmap.js?v=15';
+import { footballModelsAvailable } from './yolo.js?v=15';
+import { setStatus, fmtTime, fmtTimePrecise, download, hiDPI, rgba, ensureDuration, fitCanvas } from './util.js?v=15';
 
 const $ = (id) => document.getElementById(id);
 
@@ -141,6 +141,7 @@ export function initMatchMode() {
       S.project.frames = res.frames;
       S.project.players = res.players;
       S.project.autoCalibs = res.autoCalibs || [];
+      S.project.score = res.score || null; // score changes read from the on-screen scoreboard
       S.project.sampleFps = fps;
       autoTeams();
       setStatus(`Tracked ${Object.keys(res.players).length} IDs over ${res.frames.length} frames`);

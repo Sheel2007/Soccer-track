@@ -1,8 +1,8 @@
 // Tactical board: top-down pitch with player chips and the ball, synced to the video.
-import { PITCH } from './homography.js?v=10';
-import { sampleAt } from './stats.js?v=10';
-import { teamColor } from './render.js?v=10';
-import { hexToRgb } from './util.js?v=10';
+import { PITCH } from './homography.js?v=15';
+import { sampleAt } from './stats.js?v=15';
+import { teamColor } from './render.js?v=15';
+import { hexToRgb } from './util.js?v=15';
 
 const MARGIN = 4; // metres of grass drawn around the pitch
 

@@ -1,8 +1,8 @@
 // Turns tracked boxes into positions (metres), per-player metrics, possession and passes.
-import { PITCH } from './homography.js?v=10';
-import { makeMapper, calibAt, PLAYER_HEIGHT_M } from './pitchmap.js?v=10';
-import { applyH } from './homography.js?v=10';
-import { cleanTrack, cleanBall } from './smoothing.js?v=10';
+import { PITCH } from './homography.js?v=15';
+import { makeMapper, calibAt, PLAYER_HEIGHT_M } from './pitchmap.js?v=15';
+import { applyH } from './homography.js?v=15';
+import { cleanTrack, cleanBall } from './smoothing.js?v=15';
 
 export { PLAYER_HEIGHT_M };
 

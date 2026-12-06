@@ -1,8 +1,8 @@
 // Draws the broadcast view: video, tracking overlays, telestration and the minipitch.
-import { applyH, PITCH } from './homography.js?v=10';
-import { sampleAt, PLAYER_HEIGHT_M } from './stats.js?v=10';
-import { calibAt } from './pitchmap.js?v=10';
-import { rgba } from './util.js?v=10';
+import { applyH, PITCH } from './homography.js?v=15';
+import { sampleAt, PLAYER_HEIGHT_M } from './stats.js?v=15';
+import { calibAt } from './pitchmap.js?v=15';
+import { rgba } from './util.js?v=15';
 
 const TEAM_OTHER = '#c9d1d9';
 

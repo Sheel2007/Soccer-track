@@ -28,6 +28,9 @@ const NONE = -Math.log(0.3); // per 0.1 s without the ball
 const RESTART = 4; // starting a new chain (a jump to somewhere the ball could not have gone)
 const EDGE_COST = 0.8; // extra cost at the left/right edge of the picture (0 at the centre)
 const HOLD = 0.6; // per 0.1 s with the ball hidden at a player's feet
+const HIDE_S = 2.5; // hidden at someone's feet for longer than this without being seen: doubtful
+const HIDE_LONG = 1.5; // per 0.1 s hidden after HIDE_S (more than not having the ball at all)
+const SEEN_Q = 0.3; // a detection at the feet at least this confident shows the ball is there
 const BOOT = 0.3; // per 0.1 s: a detection at someone's feet may be a boot
 const HOLD_ENTER = 0.3; // the ball reaching a player's feet
 const RELEASE = 0.2; // the ball leaving a player's feet
@@ -35,6 +38,7 @@ const SWITCH = 2.0; // the ball passing between two players' feet without being 
 const NEAR_WEIGHT = 0.5; // weight of an unexplained reachable detection near other players
 const OPEN_WEIGHT = 1; // weight of an unexplained open-grass detection
 const GONE = 0.6; // per 0.1 s unseen after a fast ball
+const GONE_S = 1.5; // longest the ball can stay "gone" (out of view, in the net) before it is just lost
 const FAST = 5; // player heights per second: a shot, clearance or long pass
 const HOLD_RESTART = 4; // the ball first seen as hidden at someone's feet (no track leading there)
 const FEET_REACH = 0.5; // a ball this many player heights from the feet is at the feet
@@ -43,7 +47,7 @@ const FEET_REACH = 0.5; // a ball this many player heights from the feet is at t
  * @param frames [{cands:[{x,y,w,h,q,u,v}], refH, seg, cam:[dx,dy], players?:[{id,u,v,h}]}] (mutated);
  *   players: tracked people with their feet (bottom centre) in pan-free pixels
  */
-export function cleanCandidates(frames, dt = 0.1) {
+export function cleanCandidates(frames, dt = 0.1, ballCol = null) {
   // Ball size relative to players, from confident detections.
   const ratios = [];
   for (const f of frames) for (const c of f.cands) if (c.q >= 0.5 && c.model) ratios.push(c.w / f.refH);
@@ -67,7 +71,7 @@ export function cleanCandidates(frames, dt = 0.1) {
       return fixed < 0.6 / dt;
     });
   }
-  dropPitchMarks(frames, dt);
+  dropPitchMarks(frames, dt, ballCol);
   return frames;
 }
 
@@ -76,7 +80,7 @@ export function cleanCandidates(frames, dt = 0.1) {
  * stay put on the pitch, and nobody is near them for long stretches. A ball can also lie still,
  * but rarely for a second or more with no player close by.
  */
-function dropPitchMarks(frames, dt) {
+function dropPitchMarks(frames, dt, ballCol) {
   const LINK = Math.max(1, Math.round(0.4 / dt)); // frames a mark may go undetected
   const MIN_SPAN = 1.0; // seconds
   const MARK_EXTENT = 2.5; // seconds
@@ -137,8 +141,20 @@ function dropPitchMarks(frames, dt) {
     // Judged as a group only when it keeps reappearing over a long stretch: a ball can rest in
     // the net or by the corner flag for a while, a mark stays for good.
     const first = Math.min(...g.runs.map((r) => r.items[0].i)), last = Math.max(...g.runs.map((r) => r.items.at(-1).i));
+    // In the ball's own colour (a yellow ball; spots and lines are white): a ball placed for a
+    // corner or free kick, waiting for the kick with nobody close.
+    if (ballCol) {
+      const items = g.runs.flatMap((r) => r.items);
+      // Seen by the detector, not only by colour (a steward's vest is found by colour alone).
+      if (items.filter((x) => !x.c.byColour && x.c.lab && dLab(x.c.lab, ballCol) <= BALL_COLOUR.match * 1.5).length >= 0.5 * items.length) continue;
+    }
     const all = (last - first) * dt >= MARK_EXTENT && lonely(g.runs);
-    for (const r of g.runs) if (all || lonely([r])) for (const { c } of r.items) c.mark = true;
+    // Found by colour alone and still for a second or more: a steward's hi-vis vest or a
+    // sitting photographer, not the ball (a resting ball is still found by the detector).
+    const items = g.runs.flatMap((r) => r.items);
+    const byColour = items.filter((x) => x.c.byColour).length >= 0.5 * items.length;
+    const still = byColour && g.runs.reduce((s, r) => s + r.span, 0) >= MIN_SPAN;
+    for (const r of g.runs) if (all || still || lonely([r])) for (const { c } of r.items) c.mark = true;
   }
   for (const f of frames) f.cands = f.cands.filter((c) => !c.mark);
 }
@@ -194,11 +210,18 @@ export function linkBall(frames, dt, W = 0) {
     // Held states, one per player: the ball at that player's feet. Seen there (a detection close to
     // the feet) or hidden by boots and legs (a fixed price).
     const held = (f.players || []).map((p) => {
-      const s = { id: p.id, h: p.h, held: true, fi: i, u: p.u, v: p.v - 0.2 * p.h, em: HOLD * k + ignoreAll, c: null };
+      const s = { id: p.id, h: p.h, held: true, fi: i, u: p.u, v: p.v - 0.2 * p.h, em: HOLD * k + ignoreAll, c: null, hid: 0 };
       for (const c of f.cands) {
         if (Math.hypot(c.u - s.u, c.v - s.v) < 0.45 * p.h && (!s.c || c.q > s.c.q)) s.c = c;
       }
       if (s.c) { s.u = s.c.u; s.v = s.c.v; s.em = Math.min(s.em, s.c.em); }
+      // Hidden for hid frames in a row: a dribbler hides the ball for a moment, nobody for long.
+      // A faint detection at the feet (boot, sock) does not count as seeing the ball.
+      s.seen = !!s.c && s.c.q >= SEEN_Q;
+      s.emAt = (hid) => (s.seen ? s.em : Math.min(s.c ? s.c.em : Infinity, (hid * dt <= HIDE_S + 1e-6 ? HOLD : HIDE_LONG) * k + ignoreAll));
+      // Starting at someone's feet without having seen the ball get there: as good as long hidden.
+      s.hid = s.seen ? 0 : Infinity;
+      s.em = s.emAt(s.hid);
       s.cost = s.em + prevBest + (segStart ? 0 : HOLD_RESTART);
       s.back = null;
       return s;
@@ -249,8 +272,10 @@ export function linkBall(frames, dt, W = 0) {
             if (c.open || c === s.c || Math.hypot(c.u - pu, c.v - pv) > pr || Math.hypot(c.u - s.u, c.v - s.v) < 0.45 * s.h) continue;
             cost += -Math.log(1 - Math.min(0.9, c.q)) * k * NEAR_WEIGHT;
           }
-          cost += p.cost + s.em + gapCost;
-          if (cost < s.cost) { s.cost = cost; s.back = p; }
+          // Time since the ball was last seen: passing between feet unseen does not reset it.
+          const hid = s.seen ? 0 : (p.held ? p.hid : p.q >= SEEN_Q ? 0 : Infinity) + g;
+          cost += p.cost + s.emAt(hid) + gapCost;
+          if (cost < s.cost) { s.cost = cost; s.back = p; s.hid = hid; }
         }
       }
     }
@@ -260,6 +285,9 @@ export function linkBall(frames, dt, W = 0) {
     if (segStart) gone = Infinity;
     else {
       gone += GONE * k + ignoreAll;
+      // Gone is cheaper than any state that has the ball, so it must not last: once a shot is over
+      // the ball comes back into play and has to be found again.
+      if (goneFrom && (i - goneFrom.fi) * dt > GONE_S + 1e-6) gone = Infinity;
       // Fast here or one step before (a shot slows down in the net, or the last sighting is short).
       const speed = (a) => (a.back && !a.back.held ? Math.hypot(a.u - a.back.u, a.v - a.back.v) / ((a.fi - a.back.fi) * dt * frames[a.fi].refH) : 0);
       for (const c of frames[i - 1].cands) {
@@ -396,11 +424,75 @@ function fillPlayerGaps(frames, dt) {
   }
 }
 
+// Lightness matters less than hue: shadows and motion blur shift L a lot.
+const dLab = (p, q) => Math.sqrt(0.35 * (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2);
+const BALL_COLOUR = {
+  minChroma: 25, // a white ball looks like pitch marks, socks and boots: colour tells nothing then
+  minFromGrass: 35, // a small ball's centre is blended with grass in low resolution: not its colour
+  match: 18, // Lab distance of a matching colour (scale of the boost)
+  mismatch: 35, // further than this from the ball colour: not the ball
+};
+
+/**
+ * The match ball's colour, learned from the clip: the commonest colour among confident detections
+ * in open grass (boots and socks are at players' feet). Returns Lab or null.
+ */
+export function learnBallColour(frames) {
+  const pts = [];
+  for (const f of frames) {
+    for (const c of f.cands) {
+      if (!c.lab || !c.model || c.q < 0.5) continue;
+      const open = !(f.players || []).some((p) => Math.abs(c.u - p.u) < 0.5 * p.h && c.v > p.v - 1.2 * p.h && c.v < p.v + 0.3 * p.h);
+      if (open) pts.push(c.lab);
+    }
+  }
+  return ballColourFrom(pts, frames.map((f) => f.grass).filter(Boolean));
+}
+
+/**
+ * The commonest colour among ball samples (Lab), if it is common enough and clearly not grass.
+ * @param pts Lab colours of confident ball detections in open grass; grass: Lab grass colours
+ */
+export function ballColourFrom(pts, grass) {
+  if (pts.length < 8 || !grass.length) return null;
+  let best = null, bestN = 0;
+  for (const p of pts) {
+    const n = pts.filter((q) => dLab(p, q) < 12).length;
+    if (n > bestN) { bestN = n; best = p; }
+  }
+  if (bestN < Math.max(8, 0.25 * pts.length)) return null;
+  const near = pts.filter((q) => dLab(best, q) < 12);
+  const col = [0, 1, 2].map((k) => near.reduce((s, q) => s + q[k], 0) / near.length);
+  // Only a colour that stands out from the grass identifies the ball.
+  const g = [0, 1, 2].map((k) => grass.map((x) => x[k]).sort((a, b) => a - b)[grass.length >> 1]);
+  if (dLab(col, g) < BALL_COLOUR.minFromGrass || Math.hypot(col[1], col[2]) < BALL_COLOUR.minChroma) return null;
+  return col;
+}
+
+/**
+ * A coloured ball (yellow winter ball, orange snow ball) is told apart by colour: detections of
+ * that colour are more believable, white spots and boots less. Detections without colour are left.
+ */
+function applyBallColour(frames, col) {
+  if (!col || Math.hypot(col[1], col[2]) < BALL_COLOUR.minChroma) return;
+  for (const f of frames) {
+    for (const c of f.cands) {
+      if (!c.lab || c.byColour) continue; // found by its colour in the first place
+      const d = dLab(c.lab, col);
+      if (d > BALL_COLOUR.mismatch) c.q *= 0.4;
+      else c.q += (1 - c.q) * 0.75 * Math.exp(-((d / BALL_COLOUR.match) ** 2));
+    }
+  }
+}
+
 export function trackBall(input, dt, W = 0) {
   // Work on copies: the linker annotates candidates (cost, back pointers).
   const frames = input.map((f) => ({ ...f, cands: f.cands.map((c) => ({ ...c })) }));
   fillPlayerGaps(frames, dt);
-  cleanCandidates(frames, dt);
+  // The ball's colour first: it also tells a ball waiting for a set piece from a pitch mark.
+  const col = learnBallColour(frames);
+  cleanCandidates(frames, dt, col);
+  applyBallColour(frames, col);
   const path = pruneBallChains(linkBall(frames, dt, W), frames, dt);
   return fillBallGaps(path, frames, dt);
 }

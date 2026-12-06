@@ -1,7 +1,7 @@
-import { getDetector, getPose, detectBall, POSE_EDGES } from './vision.js?v=10';
-import { DRILLS, TouchCounter } from './drills.js?v=10';
-import { saveSession } from './history.js?v=10';
-import { setStatus, fmtTime, ensureDuration, fitCanvas } from './util.js?v=10';
+import { getDetector, getPose, detectBall, POSE_EDGES } from './vision.js?v=15';
+import { DRILLS, TouchCounter } from './drills.js?v=15';
+import { saveSession } from './history.js?v=15';
+import { setStatus, fmtTime, ensureDuration, fitCanvas } from './util.js?v=15';
 
 const $ = (id) => document.getElementById(id);
 

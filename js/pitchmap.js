@@ -4,8 +4,8 @@
 // that increments at every cut. A calibration made at one moment is shifted by the pan since
 // then, so it stays valid for the whole shot. Without a calibration an approximate mapping is
 // estimated from how player height changes with depth (perspective), good enough for a board view.
-import { applyH, invertH, PITCH, solveHomography, fitHomography } from './homography.js?v=10';
-import { PITCH_KEYPOINTS } from './yolo.js?v=10';
+import { applyH, invertH, PITCH, solveHomography, fitHomography } from './homography.js?v=15';
+import { PITCH_KEYPOINTS } from './yolo.js?v=15';
 
 export const PLAYER_HEIGHT_M = 1.8;
 
@@ -47,12 +47,14 @@ export function calibrations(project) {
 export function calibAt(project, t, approx = false) {
   const { cam, seg } = camAt(project, t);
   const user = calibrations(project).find((k) => (k.seg ?? 0) === seg);
-  if (!user) {
-    const auto = autoAt(project, t, seg, cam);
-    if (auto) return auto;
-  }
-  const c = user || (approx ? approxCalib(project, seg) : null);
-  if (!c) return null;
+  if (user) return fromCalib(user, cam);
+  const auto = autoAt(project, t, seg, cam);
+  if (auto && (!auto.approx || approx)) return auto;
+  return approx ? fromCalib(approxCalib(project, seg), cam) : null;
+}
+
+/** A stored calibration moved to the current camera pan. */
+function fromCalib(c, cam) {
   if (c.model) {
     // Camera model: rotate the camera by the tracked pan instead of shifting the picture.
     const m = c.model;
@@ -150,26 +152,133 @@ const mulH = (A, B) => mul(A, B);
 const normH = (H) => H.map((v) => v / H[8]);
 
 /**
- * Calibration at time t from the automatic keyframes of this shot: each nearby keyframe is
- * shifted by the camera pan since it was taken, and the two nearest are blended over time.
+ * Calibration at time t from the automatic keyframes of this shot. Each keyframe is shifted by
+ * the camera pan since it was taken. Between two keyframes the mapping is either a blend of the
+ * two or one keyframe alone, whichever keeps the tracked players on the pitch over that stretch:
+ * a landmark fit is sometimes wrong (few landmarks, a zoom the pan shift does not follow), and
+ * blending towards a wrong fit drags the whole stretch off the pitch.
  */
 function autoAt(project, t, seg, cam) {
-  const ks = project.autoCalibs?.filter((k) => k.seg === seg);
-  if (!ks?.length) return null;
-  const shifted = (k) => {
-    const dx = k.cam[0] - cam[0], dy = k.cam[1] - cam[1];
-    return normH(mulH(k.H, translate(dx, dy)));
-  };
-  let i = ks.findIndex((k) => k.t >= t);
-  let H;
-  if (i <= 0) H = shifted(ks[i < 0 ? ks.length - 1 : 0]);
-  else {
-    const a = ks[i - 1], b = ks[i], w = (t - a.t) / (b.t - a.t);
-    const Ha = shifted(a), Hb = shifted(b);
-    H = Ha.map((v, j) => v + (Hb[j] - v) * w);
-  }
-  const Hinv = invertH(H);
+  const plan = autoPlan(project, seg);
+  if (!plan) return null;
+  const { ks, choice } = plan;
+  let i = 0;
+  while (i < ks.length && ks[i].t <= t) i++;
+  const o = choice[i];
+  if (o.approx) return { approx: true, ...fromCalib(approxCalib(project, seg), cam) };
+  const H = o.H(t, cam);
+  const Hinv = H && invertH(H);
   return Hinv ? { H, Hinv, approx: false, auto: true } : null;
+}
+
+const shiftedH = (k, cam) => normH(mulH(k.H, translate(k.cam[0] - cam[0], k.cam[1] - cam[1])));
+
+/**
+ * Blend of two mappings with weight w on b: the pitch positions of four image points are blended
+ * and a homography refitted through them (blending the matrices themselves can pass through a
+ * degenerate one and throw points hundreds of metres away).
+ */
+function blendH(Ha, Hb, w, W, Himg) {
+  const img = [[0.1 * W, 0.5 * Himg], [0.9 * W, 0.5 * Himg], [0.9 * W, 0.95 * Himg], [0.1 * W, 0.95 * Himg]];
+  const pit = img.map((q) => {
+    const pa = applyH(Ha, q), pb = applyH(Hb, q);
+    return [pa[0] + (pb[0] - pa[0]) * w, pa[1] + (pb[1] - pa[1]) * w];
+  });
+  return solveHomography(img, pit) || (w < 0.5 ? Ha : Hb);
+}
+
+const autoCache = new WeakMap();
+const PICK_WINDOW_S = 12; // keyframes this far from a stretch may stand in for its own two
+
+/**
+ * Height (m) a player box implies under mapping H: the box height in pixels times the ground
+ * scale across the picture at the feet. About 2 m when H is right (boxes have some margin).
+ * The landmark model sometimes labels the goal area as the penalty area (and the "D" as the
+ * centre circle) on close views near a goal; such a fit is self-consistent but about three
+ * times too large, and players come out 4 m tall.
+ */
+function impliedHeight(H, x, y, h) {
+  const a = applyH(H, [x - h / 2, y + h / 2]), b = applyH(H, [x + h / 2, y + h / 2]);
+  return Math.hypot(a[0] - b[0], a[1] - b[1]);
+}
+const HEIGHT_OK = [1.3, 2.9]; // median implied height of a trustworthy fit
+const HEIGHT_PLAUSIBLE = [1, 3.4]; // one player under a usable mapping
+
+function autoPlan(project, seg) {
+  let c = autoCache.get(project);
+  if (!c || c.autoCalibs !== project.autoCalibs || c.frames !== project.frames) {
+    c = { autoCalibs: project.autoCalibs, frames: project.frames, segs: new Map() };
+    autoCache.set(project, c);
+  }
+  if (c.segs.has(seg)) return c.segs.get(seg);
+  const frames = project.frames.filter((f) => f.seg === seg && f.p?.length);
+  // Keyframes whose scale fits the players around them.
+  const ks = (project.autoCalibs || []).filter((k) => {
+    if (k.seg !== seg) return false;
+    const hs = [];
+    for (const f of frames) {
+      if (Math.abs(f.t - k.t) > 0.5) continue;
+      const H = shiftedH(k, f.cam || [0, 0]);
+      for (const [, x, y, , h] of f.p) hs.push(impliedHeight(H, x, y, h));
+    }
+    if (hs.length < 3) return true;
+    hs.sort((a, b) => a - b);
+    const m = hs[hs.length >> 1];
+    return m >= HEIGHT_OK[0] && m <= HEIGHT_OK[1];
+  }).sort((a, b) => a.t - b.t);
+  let plan = null;
+  if (ks.length) {
+    const W = project.W, Himg = project.H || (W * 9) / 16;
+    // Players a mapping puts off the pitch (with a margin for the run-off) or at an impossible size.
+    const bad = (fs, o) => {
+      let n = 0;
+      for (const f of fs) {
+        const cam = f.cam || [0, 0];
+        const H = o.approx ? fromCalib(approxCalib(project, seg), cam).H : o.H(f.t, cam);
+        for (const [, x, y, , h] of f.p) {
+          const [mx, my] = H ? applyH(H, [x, y + h / 2]) : [NaN, NaN];
+          const ih = H ? impliedHeight(H, x, y, h) : NaN;
+          if (!(mx > -4 && mx < PITCH.length + 4 && my > -4 && my < PITCH.width + 4)) n++;
+          else if (!(ih >= HEIGHT_PLAUSIBLE[0] && ih <= HEIGHT_PLAUSIBLE[1])) n++;
+        }
+      }
+      return n;
+    };
+    const single = (k) => ({ H: (t, cam) => shiftedH(k, cam) });
+    const choice = [];
+    for (let i = 0; i <= ks.length; i++) {
+      const a = ks[i - 1], b = ks[i];
+      const t0 = a ? a.t : -Infinity, t1 = b ? b.t : Infinity;
+      const fs = frames.filter((f) => f.t >= t0 && f.t < t1);
+      const opts = [];
+      if (a && b) opts.push({ H: (t, cam) => blendH(shiftedH(a, cam), shiftedH(b, cam), (t - a.t) / (b.t - a.t), W, Himg) });
+      else opts.push(single(a || b));
+      // Other keyframes of the shot close to this stretch, each on its own.
+      for (const k of ks) {
+        if (k === (a || b) && !(a && b)) continue;
+        const gap = Math.max(0, t0 - k.t, k.t - t1);
+        if (gap <= PICK_WINDOW_S) opts.push(single(k));
+      }
+      opts.push({ approx: true }); // estimate from player sizes (see approxCalib)
+      let best = opts[0];
+      if (fs.length) {
+        const pts = fs.reduce((s, f) => s + f.p.length, 0);
+        let bestBad = bad(fs, opts[0]);
+        // Another option must clearly beat the default (blend of the two nearest, or the nearest).
+        const defaultBad = bestBad;
+        for (const o of opts.slice(1)) {
+          // The rough size-based estimate only when the landmark fits are clearly wrong here.
+          if (o.approx && defaultBad < 0.25 * pts) continue;
+          const n = bad(fs, o);
+          if (n < bestBad - Math.max(2, 0.03 * pts)) { best = o; bestBad = n; }
+        }
+      }
+      choice.push(best);
+    }
+    plan = { ks, choice };
+  }
+  c.segs.set(seg, plan);
+  return plan;
 }
 
 const approxCache = new WeakMap();

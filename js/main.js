@@ -1,6 +1,6 @@
-import { initDrillMode } from './drillMode.js?v=10';
-import { initMatchMode } from './matchMode.js?v=10';
-import { initHistory, renderHistory } from './history.js?v=10';
+import { initDrillMode } from './drillMode.js?v=15';
+import { initMatchMode } from './matchMode.js?v=15';
+import { initHistory, renderHistory } from './history.js?v=15';
 
 document.querySelectorAll('.tab').forEach((tab) => {
   tab.onclick = () => {

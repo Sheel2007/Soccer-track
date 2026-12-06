@@ -1,7 +1,7 @@
 // Match events: automatic detection (goals, shots, highlight moments) plus manual tagging, and the
 // counters built from them.
-import { applyH, PITCH } from './homography.js?v=10';
-import { calibAt } from './pitchmap.js?v=10';
+import { applyH, PITCH } from './homography.js?v=15';
+import { calibAt } from './pitchmap.js?v=15';
 
 export const EVENT_TYPES = {
   goal: { label: 'Goal', icon: '⚽' },
@@ -97,12 +97,56 @@ export function detectEvents(project, stats) {
   // ---- broadcast pattern (works without calibration) ----
   out.push(...detectHighlights(project, stats));
 
+  // ---- the on-screen score (broadcast footage) ----
+  if (project.score?.changes) scoreGoals(project, out);
+
   for (const e of out) {
     e.auto = true;
     e.key = `${e.type}@${e.t.toFixed(1)}`;
     delete e.right;
   }
   return out.sort((a, b) => a.t - b.t);
+}
+
+/** Seconds before a score change in which the goal itself is looked for. */
+const SCORE_LOOKBACK = 60;
+
+/**
+ * When the scoreboard was read (see scoreboard.js), it decides which goals count: each score
+ * change is one goal, placed at the latest goal, shot on target or near-goal moment before the
+ * change (the score updates after the celebration and replays), and goals the tracking found
+ * without a score change (offside, fouls, a ball beside the post that looked in) become
+ * "possible goal" moments instead.
+ */
+function scoreGoals(project, out) {
+  const teamOf = (side) => (side === 'left' ? 0 : side === 'right' ? 1 : null);
+  const used = new Set();
+  const goals = [];
+  for (const c of project.score.changes) {
+    const team = teamOf(c.side);
+    // The score was last seen unchanged at tPrev: the goal came before the new score showed.
+    const end = c.t, start = (c.tPrev ?? c.t) - SCORE_LOOKBACK;
+    const rank = { goal: 3, onTarget: 2, highlight: 1 };
+    let best = null;
+    for (const e of out) {
+      if (!rank[e.type] || used.has(e) || e.t < start || e.t > end) continue;
+      if (team != null && e.team !== team && e.type !== 'highlight') continue;
+      // Prefer the strongest kind, then the latest.
+      if (!best || rank[e.type] > rank[best.type] || (rank[e.type] === rank[best.type] && e.t > best.t)) best = e;
+    }
+    if (best) used.add(best);
+    goals.push({
+      t: best ? best.t : c.tPrev ?? c.t, type: 'goal', team: team ?? best?.team ?? 0, conf: best ? 0.9 : 0.7,
+      why: best ? `score changed on the scoreboard; ${best.why}` : 'score changed on the scoreboard',
+    });
+  }
+  for (let i = out.length - 1; i >= 0; i--) {
+    const e = out[i];
+    if (e.type === 'goal' && !used.has(e)) {
+      out[i] = { ...e, type: 'highlight', conf: 0.4, why: `${e.why}, but the score did not change (offside or foul?)` };
+    } else if (used.has(e) && (e.type === 'highlight' || e.type === 'goal')) out.splice(i, 1); // now a goal
+  }
+  out.push(...goals);
 }
 
 function detectHighlights(project, stats) {

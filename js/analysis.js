@@ -1,10 +1,12 @@
 // Offline clip analysis: samples frames, detects players + ball, tracks IDs, samples jersey colours.
-import { getDetector, toBox } from './vision.js?v=10';
-import { Tracker } from './tracker.js?v=10';
-import { CameraTracker } from './camera.js?v=10';
-import { getModel, detect, pitchKeypoints, PLAYER_CLASSES } from './yolo.js?v=10';
-import { homographyFromKeypoints, fitDisagreement } from './pitchmap.js?v=10';
-import { trackBall } from './ball.js?v=10';
+import { getDetector, toBox } from './vision.js?v=15';
+import { Tracker } from './tracker.js?v=15';
+import { CameraTracker } from './camera.js?v=15';
+import { getModel, detect, pitchKeypoints, PLAYER_CLASSES } from './yolo.js?v=15';
+import { homographyFromKeypoints, fitDisagreement } from './pitchmap.js?v=15';
+import { trackBall, ballColourFrom } from './ball.js?v=15';
+import { bandThumb, scoreChanges } from './scoreboard.js?v=15';
+import { relinkTracks } from './relink.js?v=15';
 
 function seek(video, t) {
   return new Promise((resolve) => {
@@ -86,13 +88,17 @@ function onGrass(img, W, H, p) {
 
 /**
  * Wide (main camera) shot test, after the rule broadcast tracking pipelines use: keep a frame only
- * if most of it is grass and the players look small. Close-ups, low-angle replays, crowd
- * and bench shots fail; analysing them only produces wrong positions, so they are skipped.
+ * if most of it is grass and it shows many small players. Close-ups, celebrations, low-angle
+ * replays, crowd, bench and line-up shots fail; analysing them only produces wrong positions, so
+ * they are skipped.
  */
 /** Longest time (s) between two pitch-landmark fits within a shot. */
 const PITCH_MAX_S = 4;
 
-export const WIDE_SHOT = { grass: 0.4, playerHeight: 0.16 }; // share of frame; median height / frame height
+// grass: share of frame; playerHeight: median height / frame height. players: people needed to
+// enter / stay in the wide view. In a close-up the detector misses the (huge) players and only
+// boxes a few legs and boots, which look like small players; the main camera always shows many.
+export const WIDE_SHOT = { grass: 0.4, playerHeight: 0.16, players: 6, playersStay: 4 };
 
 /** Grass in HSV: green hue, some saturation, not too dark. */
 function isGrassHsv(r, g, b) {
@@ -115,6 +121,21 @@ export function grassFraction(img, W, H) {
     }
   }
   return n ? g / n : 0;
+}
+
+/** Mean colour (Lab) of the grass, sampled on a coarse grid; null if there is hardly any. */
+function grassLab(img, W, H) {
+  const step = Math.max(1, Math.round(W / 60));
+  const sum = [0, 0, 0];
+  let n = 0;
+  for (let y = step >> 1; y < H; y += step) {
+    for (let x = step >> 1; x < W; x += step) {
+      const i = (y * W + x) * 4;
+      if (!isGrassHsv(img[i], img[i + 1], img[i + 2])) continue;
+      sum[0] += img[i]; sum[1] += img[i + 1]; sum[2] += img[i + 2]; n++;
+    }
+  }
+  return n >= 20 ? rgbToLab(sum.map((v) => v / n)).map(r1) : null;
 }
 
 /** Median person height over frame height (null with no people). */
@@ -214,6 +235,84 @@ export function findBallBlobs(img, W, H, refH, persons) {
   return keep.slice(0, 25);
 }
 
+/** Lookup table over RGB (6 bits a channel): true where the colour is within maxD of col (Lab). */
+function colourLut(col, maxD) {
+  const lut = new Uint8Array(1 << 18);
+  for (let r = 0; r < 64; r++) for (let g = 0; g < 64; g++) for (let b = 0; b < 64; b++) {
+    const [L, A, B] = rgbToLab([r * 4 + 2, g * 4 + 2, b * 4 + 2]);
+    if (Math.sqrt(0.35 * (L - col[0]) ** 2 + (A - col[1]) ** 2 + (B - col[2]) ** 2) < maxD) lut[(r << 12) | (g << 6) | b] = 1;
+  }
+  return lut;
+}
+/** Max Lab distance from the learned ball colour for a pixel to count as ball coloured. */
+const BALL_PIXEL_DIST = 18;
+
+/**
+ * Once the ball's colour is known (a yellow winter ball, say), compact blobs of that colour in
+ * grass are ball candidates too: the detector misses a blurred or half-hidden ball now and then.
+ */
+function findColourBlobs(img, W, H, refH, lut, persons) {
+  const step = Math.max(1, Math.round(W / 960));
+  const gw = Math.floor(W / step), gh = Math.floor(H / step);
+  const mask = new Uint8Array(gw * gh);
+  for (let y = 0; y < gh; y++) {
+    for (let x = 0; x < gw; x++) {
+      const i = (y * step * W + x * step) * 4;
+      if (lut[((img[i] >> 2) << 12) | ((img[i + 1] >> 2) << 6) | (img[i + 2] >> 2)]) mask[y * gw + x] = 1;
+    }
+  }
+  const D = 0.17 * refH; // ball diameter, px
+  const Ds = D / step;
+  const out = [];
+  const stack = [];
+  for (let s0 = 0; s0 < mask.length; s0++) {
+    if (mask[s0] !== 1) continue;
+    let n = 0, sx = 0, sy = 0, x0 = Infinity, x1 = -1, y0 = Infinity, y1 = -1;
+    mask[s0] = 2;
+    stack.push(s0);
+    while (stack.length) {
+      const k = stack.pop();
+      const x = k % gw, y = (k - x) / gw;
+      n++; sx += x; sy += y;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      if (x > 0 && mask[k - 1] === 1) { mask[k - 1] = 2; stack.push(k - 1); }
+      if (x < gw - 1 && mask[k + 1] === 1) { mask[k + 1] = 2; stack.push(k + 1); }
+      if (y > 0 && mask[k - gw] === 1) { mask[k - gw] = 2; stack.push(k - gw); }
+      if (y < gh - 1 && mask[k + gw] === 1) { mask[k + gw] = 2; stack.push(k + gw); }
+    }
+    const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+    // Ball sized, round and solid (kit, hi-vis vests and ad lettering are bigger or ragged).
+    if (n < Math.max(1, 0.15 * Ds * Ds) || n > 1.5 * Ds * Ds + 2) continue;
+    if (Math.max(bw, bh) > 2.2 * Ds + 1 || n / (bw * bh) < 0.45 || Math.max(bw, bh) / Math.min(bw, bh) > 2.5) continue;
+    const x = (sx / n + 0.5) * step, y = (sy / n + 0.5) * step;
+    // On the pitch: mostly grass around it (the crowd and ad boards are not).
+    const R = Math.max(3, D * 0.9);
+    let grass = 0;
+    for (let a = 0; a < 12; a++) {
+      const px = Math.round(x + R * Math.cos((a * Math.PI) / 6)), py = Math.round(y + R * Math.sin((a * Math.PI) / 6));
+      if (px < 0 || py < 0 || px >= W || py >= H) continue;
+      const j = (py * W + px) * 4;
+      if (isGrass(img[j], img[j + 1], img[j + 2])) grass++;
+    }
+    if (grass < 6) continue;
+    // Not on a player's shirt or shorts (boots at the feet are left to the tracker).
+    if (persons.some((p) => Math.abs(x - p.x) < p.w * 0.5 && y > p.y - p.h / 2 && y < p.y + p.h * 0.3)) continue;
+    // Not a sock or boot under a kit of the same colour (a keeper in the ball's colour):
+    // a ball has grass above it, a sock has shorts and shirt.
+    const cx = (sx / n) | 0;
+    let above = 0, seen = 0;
+    for (let yy = Math.max(0, Math.round(y0 - 4 * Ds)); yy < y0 - 0.5 * Ds; yy++) {
+      for (let xx = Math.max(0, Math.round(cx - Ds)); xx <= Math.min(gw - 1, cx + Ds); xx++) {
+        seen++;
+        if (mask[yy * gw + xx]) above++;
+      }
+    }
+    if (seen && above / seen > 0.12) continue;
+    out.push({ x, y, w: Math.max(3, D * 0.8), h: Math.max(3, D * 0.8), q: 0.45, byColour: true });
+  }
+  return out.slice(0, 8);
+}
+
 /**
  * @returns {Promise<{frames, players}>}
  * frames: [{t, p:[[id,x,y,w,h]], b:[x,y,w,h]|null, cam:[Dx,Dy], seg, mh, np}] in source video pixels.
@@ -245,9 +344,14 @@ export async function analyzeVideo(video, { fps, model, tiled, onProgress, isCan
   const step = 1 / fps;
   const started = performance.now();
   let refH = H * 0.08;
+  // The ball's colour, learned from confident detections as the clip goes (see findColourBlobs).
+  const colourSamples = [], grassSamples = [];
+  let ballLut = null;
   const camera = new CameraTracker(W, H);
   let wasSkipped = false, wasSkippedPitch = false;
   let skipped = 0;
+  const thumbs = [];
+  let lastThumbT = -Infinity;
   // Shot index: a new one at every camera cut and wherever the wide view starts or stops, so
   // nothing (tracks, ball path, pan) is ever carried across a change of view.
   let shot = 0, prevWide = true;
@@ -280,6 +384,8 @@ export async function analyzeVideo(video, { fps, model, tiled, onProgress, isCan
     // A cut (replay, close-up) breaks every track: positions on both sides are unrelated.
     if (cam.cut) { tracker.reset(); shot++; }
     const img = wctx.getImageData(0, 0, W, H).data;
+    // Once a second, the top of the picture for reading the on-screen score (see scoreboard.js).
+    if (t - lastThumbT >= 1 - 1e-6) { lastThumbT = t; thumbs.push({ t: +t.toFixed(3), ...bandThumb(img, W, H) }); }
     const minH = H * 0.025;
     // Only the wide main-camera view is analysed (see WIDE_SHOT).
     const grass = grassFraction(img, W, H);
@@ -299,7 +405,7 @@ export async function analyzeVideo(video, { fps, model, tiled, onProgress, isCan
     }
     lap('players');
     const scale = playerScale(persons, H);
-    if (scale !== null && scale > WIDE_SHOT.playerHeight) {
+    if (persons.length < (prevWide && !cam.cut ? WIDE_SHOT.playersStay : WIDE_SHOT.players) || scale > WIDE_SHOT.playerHeight) {
       skipFrame(t, cam, grass);
       continue;
     }
@@ -363,12 +469,34 @@ export async function analyzeVideo(video, { fps, model, tiled, onProgress, isCan
         if (near) near.q = Math.min(0.95, near.q + d.score);
       }
     }
-    for (const c of cands) { c.u = c.x - cam.cam[0]; c.v = c.y - cam.cam[1]; }
+    const grassCol = grassLab(img, W, H);
+    if (ballLut) {
+      for (const b of findColourBlobs(img, W, H, refH, ballLut, persons)) {
+        if (!cands.some((c) => Math.hypot(c.x - b.x, c.y - b.y) < refH * 0.3)) cands.push(b);
+      }
+    }
+    for (const c of cands) {
+      c.u = c.x - cam.cam[0];
+      c.v = c.y - cam.cam[1];
+      c.lab = centreLab(img, W, H, c); // the ball's colour is learned over the clip (ball.js)
+    }
+    if (!ballLut) {
+      if (grassCol && grassSamples.length < 500) grassSamples.push(grassCol);
+      for (const c of cands) {
+        if (!c.lab || c.q < 0.5 || !(c.model || !football)) continue;
+        const inPerson = persons.some((p) => Math.abs(c.x - p.x) < p.w * 0.6 && c.y > p.y - p.h / 2 && c.y < p.y + p.h * 0.8);
+        if (!inPerson) colourSamples.push(c.lab);
+      }
+      if (colourSamples.length >= 12 && colourSamples.length % 4 === 0) {
+        const col = ballColourFrom(colourSamples.slice(-200), grassSamples);
+        if (col) ballLut = colourLut(col, BALL_PIXEL_DIST);
+      }
+    }
     for (const p of persons) p.col = jerseyColor(img, W, H, p);
     const tracked = tracker.update(persons, cam.cam);
     // Players' feet (pan-free) for the ball tracker: the ball is often hidden at someone's feet.
     const feet = tracked.map((p) => ({ id: p.id, h: p.h, u: p.x - cam.cam[0], v: p.y + p.h / 2 - cam.cam[1] }));
-    ballCands.push({ cands, refH, seg: cam.seg, cam: [cam.cam[0], cam.cam[1]], players: feet });
+    ballCands.push({ cands, refH, seg: cam.seg, cam: [cam.cam[0], cam.cam[1]], players: feet, grass: grassCol });
     for (const tr of tracked) {
       if (tr.label && tr.label !== 'person') {
         const v = roleVotes.get(tr.id) || {};
@@ -427,10 +555,28 @@ export async function analyzeVideo(video, { fps, model, tiled, onProgress, isCan
     players[id] = { n, lab, color: lab ? labToRgb(lab) : null, team: lab ? 0 : 2, name: '', ...(role ? { role } : {}) };
   }
   for (const k in prof) prof[k] = Math.round(prof[k]);
-  return { frames, players, ballCands, autoCalibs, skipped, prof };
+  const score = scoreChanges(thumbs, W);
+  // Join pieces of the same player's track within a shot; IDs become 1, 2, 3...
+  const linked = relinkTracks(frames, players);
+  return { frames, players: linked.players, ballCands, autoCalibs, skipped, prof, score };
 }
 
 const r1 = (v) => Math.round(v * 10) / 10;
+
+/** Colour (Lab) at the middle of a detection: per-channel median of the central pixels. */
+function centreLab(img, W, H, c) {
+  const r = Math.max(1, Math.floor(c.w * 0.2));
+  const cx = Math.round(c.x), cy = Math.round(c.y);
+  const ch = [[], [], []];
+  for (let y = Math.max(0, cy - r); y <= Math.min(H - 1, cy + r); y++) {
+    for (let x = Math.max(0, cx - r); x <= Math.min(W - 1, cx + r); x++) {
+      const i = (y * W + x) * 4;
+      ch[0].push(img[i]); ch[1].push(img[i + 1]); ch[2].push(img[i + 2]);
+    }
+  }
+  if (!ch[0].length) return null;
+  return rgbToLab(ch.map(median)).map(r1);
+}
 const median = (a) => { const s = [...a].sort((p, q) => p - q); return s[s.length >> 1]; };
 
 /** Mean Lab colour of the chest, ignoring grass (incl. pixels blended with it) and skin. */
